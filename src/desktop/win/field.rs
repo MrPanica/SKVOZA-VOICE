@@ -1,6 +1,6 @@
 //! Verification for editing hypotheses. Never erase an unverified suffix.
 use super::super::WriteError;
-use super::{InputMode, gui_info, password_edit, wide};
+use super::{InputMode, blocked_edit, gui_info, wide};
 use windows::Win32::{System::Com::*, UI::Accessibility::*};
 use windows_sys::Win32::{
     Foundation::HWND,
@@ -97,6 +97,14 @@ fn verify_before(caret: &IUIAutomationTextRange, text: &str) -> Result<(), &'sta
     Ok(())
 }
 
+fn read_only(element: &IUIAutomationElement) -> bool {
+    unsafe {
+        element
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .is_ok_and(|value| !value.CurrentIsReadOnly().is_ok_and(|v| !v.as_bool()))
+    }
+}
+
 fn automation() -> Option<(InputMode, Option<Field>)> {
     unsafe {
         let client: IUIAutomation2 =
@@ -104,18 +112,15 @@ fn automation() -> Option<(InputMode, Option<Field>)> {
         let _ = client.SetConnectionTimeout(240);
         let _ = client.SetTransactionTimeout(160);
         let element = client.GetFocusedElement().ok()?;
-        if element.CurrentIsPassword().ok()?.as_bool() {
+        if !element.CurrentIsPassword().is_ok_and(|v| !v.as_bool()) {
             return Some((InputMode::Blocked, None));
         }
         let kind = element.CurrentControlType().ok()?;
         if kind != UIA_EditControlTypeId && kind != UIA_DocumentControlTypeId {
             return None;
         }
-        if let Ok(value) =
-            element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-            && value.CurrentIsReadOnly().ok()?.as_bool()
-        {
-            return None;
+        if read_only(&element) {
+            return Some((InputMode::Blocked, None));
         }
         let caret = selection(&element)?;
         Some((
@@ -131,16 +136,13 @@ fn automation() -> Option<(InputMode, Option<Field>)> {
 pub fn capture() -> (InputMode, Option<Field>) {
     let (_, g) = gui_info();
     let hwnd = g.hwndFocus;
-    if password_edit(hwnd) {
+    if blocked_edit(hwnd) {
         return (InputMode::Blocked, None);
     }
     if !hwnd.is_null() {
         let mut class = [0; 64];
         let n = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), 64) };
         if String::from_utf16_lossy(&class[..n as usize]).eq_ignore_ascii_case("Edit") {
-            if unsafe { GetWindowLongW(hwnd, GWL_STYLE) } & ES_READONLY != 0 {
-                return (InputMode::Blocked, None);
-            }
             if let Some(start) = position(hwnd) {
                 return (InputMode::Editable, Some(Field::Edit { hwnd, start }));
             }
@@ -197,7 +199,7 @@ impl Field {
                 let hwnd = *hwnd;
                 let end = start + old.encode_utf16().count();
                 if gui_info().1.hwndFocus != hwnd
-                    || password_edit(hwnd)
+                    || blocked_edit(hwnd)
                     || position(hwnd) != Some(end)
                 {
                     return Err(CHANGED.into());
@@ -237,6 +239,7 @@ impl Field {
                     .CompareElements(&current, element)
                     .is_ok_and(|b| b.as_bool())
                     || !current.CurrentIsPassword().is_ok_and(|b| !b.as_bool())
+                    || read_only(&current)
                 {
                     return Err(CHANGED.into());
                 }

@@ -1,4 +1,4 @@
-use skvoza_voice::{Convert, LIMIT, RATE, Speech};
+use skvoza_voice::{Convert, FileSpeech, LIMIT, RATE, Speech};
 use std::sync::{
     Arc,
     atomic::{AtomicU8, Ordering},
@@ -123,7 +123,7 @@ pub struct Recording {
     stop: Arc<AtomicU8>,
 }
 impl Recording {
-    pub fn spawn(lang: usize, source: String) -> Result<Self, String> {
+    pub fn spawn(lang: usize, source: String, live: bool) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicU8::new(0));
         let flag = stop.clone();
@@ -131,7 +131,7 @@ impl Recording {
             .name("dictation".into())
             .stack_size(12 * 1024 * 1024)
             .spawn(move || {
-                let result = std::panic::catch_unwind(|| listen(lang, &source, &flag, &tx))
+                let result = std::panic::catch_unwind(|| listen(lang, &source, live, &flag, &tx))
                     .unwrap_or_else(|_| Err("Ошибка распознавания".into()));
                 let _ = tx.send(Event::Complete(result));
             })
@@ -147,16 +147,96 @@ impl Drop for Recording {
         self.stop.store(2, Ordering::Release);
     }
 }
-type Packet = Result<Vec<f32>, String>;
+type Packet = Vec<f32>;
+
+// Count converted samples, including the last partial packet and FIR tail.
+// The same budget applies to queued packets drained after the stop hotkey.
+struct CaptureBuffer {
+    cv: Convert,
+    samples: Vec<f32>,
+    remaining: usize,
+}
+
+impl CaptureBuffer {
+    fn new(rate: u32) -> Result<Self, String> {
+        Ok(Self {
+            cv: Convert::new(rate)?,
+            samples: Vec::with_capacity(RATE / 10),
+            remaining: LIMIT,
+        })
+    }
+
+    fn push(&mut self, packet: &[f32]) {
+        if self.remaining == 0 {
+            return;
+        }
+        let start = self.samples.len();
+        self.cv.push_into(packet, &mut self.samples);
+        self.samples.truncate(start + self.remaining);
+        self.remaining -= self.samples.len() - start;
+    }
+
+    fn flush(&mut self) {
+        if self.remaining != 0 {
+            let tail = self.cv.flush();
+            let n = tail.len().min(self.remaining);
+            self.samples.extend_from_slice(&tail[..n]);
+            self.remaining -= n;
+        }
+    }
+}
+
+// When the user requests only the final text, skip the live decoder. The
+// full-context decoder still processes complete phrases during recording.
+enum Decoder {
+    Live(Box<Speech>),
+    Final(Box<FileSpeech>),
+}
+
+impl Decoder {
+    fn new(lang: usize, live: bool) -> Result<Self, String> {
+        if live {
+            Ok(Self::Live(Box::new(Speech::new(lang)?)))
+        } else {
+            Ok(Self::Final(Box::new(FileSpeech::new(RATE as u32, lang)?)))
+        }
+    }
+
+    fn push(&mut self, data: &[f32], preview: Option<&mpsc::Sender<Event>>) {
+        match self {
+            Self::Live(speech) => {
+                if let Some(tx) = preview {
+                    if let Some((draft, committed)) = speech.push_preview(data) {
+                        let _ = tx.send(Event::Preview(draft, committed));
+                    }
+                } else {
+                    speech.push(data);
+                }
+            }
+            Self::Final(speech) => speech.push(data),
+        }
+    }
+
+    fn finish(self) -> String {
+        match self {
+            Self::Live(speech) => speech.finish(),
+            Self::Final(speech) => speech.finish(),
+        }
+    }
+}
 
 fn listen(
     lang: usize,
     source: &str,
-    flag: &AtomicU8,
+    live: bool,
+    flag: &Arc<AtomicU8>,
     tx: &mpsc::Sender<Event>,
 ) -> Result<String, String> {
     let (send, recv) = mpsc::sync_channel::<Packet>(256);
     let broken = Arc::new(AtomicU8::new(0));
+    if flag.load(Ordering::Acquire) != 0 {
+        return Ok(String::new());
+    }
     #[cfg(target_os = "macos")]
     {
         super::mac::microphone()?;
@@ -165,7 +245,7 @@ fn listen(
         }
     }
     #[cfg(not(test))]
-    let (stream, rate) = open(source, send, broken.clone())?;
+    let (stream, rate) = open(source, send, broken.clone(), flag.clone())?;
     #[cfg(test)]
     let (stream, rate): (Box<dyn std::any::Any>, u32) =
         if let Ok(path) = std::env::var("GOVORI_TEST_WAV") {
@@ -185,71 +265,85 @@ fn listen(
             }
             (Box::new(send), rate)
         } else {
-            let (s, r) = open(source, send, broken.clone())?;
+            let (s, r) = open(source, send, broken.clone(), flag.clone())?;
             (Box::new(s), r)
         };
-    let mut cv = Convert::new(rate)?;
+    let mut audio = CaptureBuffer::new(rate)?;
     let _ = tx.send(Event::Ready);
-    let mut speech = Speech::new(lang)?;
+    let mut speech = Decoder::new(lang, live)?;
     let mut last_packet = Instant::now();
-    let mut previous = (String::new(), String::new());
-    let mut n = 0;
-    let mut buf = Vec::new();
-    loop {
+    let failure = loop {
         match flag.load(Ordering::Acquire) {
             2 => return Ok(String::new()),
-            1 => break,
+            1 => break None,
             _ => {}
         }
         if broken.load(Ordering::Relaxed) != 0 {
-            return Err("Потерян сигнал с микрофона".into());
+            break Some("Потерян сигнал с микрофона");
         }
         match recv.recv_timeout(Duration::from_millis(25)) {
             Ok(chunk) => {
-                buf.extend(cv.push(&chunk?));
+                audio.push(&chunk);
                 last_packet = Instant::now();
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("Микрофон отключён".into()),
+            Err(_) if flag.load(Ordering::Acquire) != 0 => break None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break Some("Микрофон отключён"),
             Err(_) if last_packet.elapsed() > Duration::from_secs(5) => {
-                return Err("Нет данных с микрофона".into());
+                break Some("Нет данных с микрофона");
             }
             Err(_) => continue,
         }
-        if buf.len() < RATE / 25 {
+        let buf = &mut audio.samples;
+        if buf.len() < RATE / 25 && audio.remaining != 0 {
             continue;
         }
-        n += buf.len();
         let rms = (buf.iter().map(|x| x * x).sum::<f32>() / (buf.len() as f32)).sqrt();
         // Send the level independently of transcript changes and before inference.
         let _ = tx.send(Event::Level(rms));
-        speech.push(&buf);
-        let snap = speech.snapshot();
-        if snap != previous {
-            previous = snap.clone();
-            let _ = tx.send(Event::Preview(snap.0, snap.1));
-        }
+        speech.push(buf, Some(tx));
         buf.clear();
-        if n >= LIMIT {
-            break;
+        if audio.remaining == 0 {
+            break None;
         }
-    }
+    };
+    // A simultaneous stop must not turn a queue overflow into a successful recording.
+    let failure = failure
+        .or_else(|| (broken.load(Ordering::Relaxed) != 0).then_some("Потерян сигнал с микрофона"));
     drop(stream);
     // Finish packets received up to the hotkey. A disconnect after shutdown is expected.
     for packet in recv.try_iter() {
         if flag.load(Ordering::Acquire) == 2 {
             return Ok(String::new());
         }
-        buf.extend(cv.push(&packet?));
+        if audio.remaining == 0 {
+            break;
+        }
+        audio.push(&packet);
+        if audio.samples.len() >= RATE / 25 {
+            speech.push(&audio.samples, None);
+            audio.samples.clear();
+        }
     }
-    buf.extend(cv.flush());
-    if !buf.is_empty() {
-        speech.push(&buf);
+    if flag.load(Ordering::Acquire) == 2 {
+        return Ok(String::new());
     }
-    Ok(speech.finish())
+    audio.flush();
+    if !audio.samples.is_empty() {
+        speech.push(&audio.samples, None);
+    }
+    let text = speech.finish();
+    if let Some(reason) = failure {
+        // Make interrupted dictation recoverable without inserting it.
+        if !text.is_empty() {
+            let _ = tx.send(Event::Preview(text, String::new()));
+        }
+        return Err(reason.into());
+    }
+    Ok(text)
 }
 
 fn deliver(send: &SyncSender<Packet>, broken: &AtomicU8, samples: Vec<f32>) {
-    if let Err(TrySendError::Full(_)) = send.try_send(Ok(samples)) {
+    if let Err(TrySendError::Full(_)) = send.try_send(samples) {
         broken.store(1, Ordering::Relaxed);
     }
 }
@@ -259,6 +353,7 @@ fn open(
     source: &str,
     send: SyncSender<Packet>,
     broken: Arc<AtomicU8>,
+    stop: Arc<AtomicU8>,
 ) -> Result<(cpal::Stream, u32), String> {
     use cpal::{
         SampleFormat as F,
@@ -292,6 +387,9 @@ fn open(
             device.build_input_stream(
                 config.into(),
                 move |data: &[$ty], _| {
+                    if stop.load(Ordering::Acquire) != 0 {
+                        return;
+                    }
                     let mono = data
                         .chunks_exact(ch)
                         .map(|frame| {
@@ -339,6 +437,7 @@ fn open(
     source: &str,
     send: SyncSender<Packet>,
     broken: Arc<AtomicU8>,
+    stop: Arc<AtomicU8>,
 ) -> Result<(AudioPipe, u32), String> {
     use std::{
         io::Read,
@@ -404,6 +503,9 @@ fn open(
         std::thread::spawn(move || {
             let mut buf = [0u8; 1280];
             while out.read_exact(&mut buf).is_ok() {
+                if stop.load(Ordering::Acquire) != 0 {
+                    break;
+                }
                 let samples = buf
                     .as_chunks::<2>()
                     .0
@@ -426,6 +528,99 @@ fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "set GOVORI_TEST_WAV to a 2–10 s English PCM16 clip and SKVOZA_EXPECTED to its transcript"]
+    fn dictation_from_wav_in_both_modes() {
+        let expected = std::env::var("SKVOZA_EXPECTED").unwrap();
+        let path = std::env::var("GOVORI_TEST_WAV").unwrap();
+        let wav = hound::WavReader::open(path).unwrap();
+        let duration = wav.duration() as f64 / wav.spec().sample_rate as f64;
+        assert!((2.0..=10.0).contains(&duration));
+        let stop_after = (duration * 15.) as usize;
+        skvoza_voice::models().unwrap();
+        for live in [true, false] {
+            let started = Instant::now();
+            let recording = Recording::spawn(1, String::new(), live).unwrap();
+            let mut previews = 0;
+            let mut ready = false;
+            let mut levels = 0;
+            loop {
+                match recording.rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                    Event::Ready => ready = true,
+                    Event::Level(_) => {
+                        assert!(ready);
+                        levels += 1;
+                        if levels == stop_after {
+                            // The last quarter is queued. Stop must preserve it.
+                            recording.finish();
+                        }
+                    }
+                    Event::Preview(t, _) if !t.is_empty() => previews += 1,
+                    Event::Preview(_, _) => {}
+                    Event::Complete(result) => {
+                        assert_eq!(result.unwrap(), expected);
+                        assert!(levels >= stop_after);
+                        assert_eq!(previews > 0, live);
+                        println!(
+                            "live={live}, {previews} previews, elapsed={:?}",
+                            started.elapsed()
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn both_modes_handle_silence_without_text() {
+        let (tx, rx) = mpsc::channel();
+        for live in [true, false] {
+            let mut decoder = Decoder::new(0, live).unwrap();
+            for _ in 0..15 {
+                decoder.push(&[0.; RATE / 25], Some(&tx));
+            }
+            assert!(decoder.finish().is_empty());
+            for event in rx.try_iter() {
+                assert!(
+                    matches!(event, Event::Preview(t,c) if live && t.is_empty() && c.is_empty())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stopped_before_opening_never_starts_capture() {
+        let (tx, _) = mpsc::channel();
+        for state in [1, 2] {
+            let flag = Arc::new(AtomicU8::new(state));
+            assert_eq!(listen(0, "missing", true, &flag, &tx), Ok(String::new()));
+        }
+    }
+
+    #[test]
+    fn limit_includes_queued_audio_and_filter_tail() {
+        for rate in [8000, 16000, 44100, 48000, 384000] {
+            let mut audio = CaptureBuffer::new(rate).unwrap();
+            audio.remaining = 637;
+            audio.push(&vec![0.4; rate as usize / 50]);
+            let first = audio.samples.len();
+            assert!(first > 0 && first < 637);
+            audio.samples.clear();
+            audio.push(&vec![0.1; rate as usize / 50]);
+            audio.flush();
+            assert_eq!(first + audio.samples.len(), 637);
+
+            let mut audio = CaptureBuffer::new(rate).unwrap();
+            audio.remaining = 20;
+            audio.push(&[0.1; 640]);
+            audio.push(&[0.2; 640]);
+            audio.flush();
+            assert_eq!(audio.samples.len(), 20);
+            assert_eq!(audio.remaining, 0);
+        }
+    }
+
     #[test]
     fn overflow_is_reported() {
         let (tx, _rx) = mpsc::sync_channel(1);

@@ -5,6 +5,32 @@ use std::time::{Duration, Instant};
 mod chromium;
 
 #[test]
+fn protected_native_fields_are_blocked() {
+    unsafe {
+        for style in [0, ES_PASSWORD, ES_READONLY] {
+            let hwnd = CreateWindowExW(
+                0,
+                w!("EDIT"),
+                w!(""),
+                WS_POPUP | style as u32,
+                0,
+                0,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            let blocked = blocked_edit(hwnd);
+            DestroyWindow(hwnd);
+            assert_eq!(blocked, style != 0);
+        }
+    }
+}
+
+#[test]
 fn correction_is_one_ordered_batch_of_key_pairs() {
     let items = edit_inputs(2, "Я!");
     let keys: Vec<_> = items

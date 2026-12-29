@@ -521,7 +521,11 @@ impl App {
                         return;
                     }
                 }
-                match Recording::spawn(self.lang, self.source.id.clone()) {
+                match Recording::spawn(
+                    self.lang,
+                    self.source.id.clone(),
+                    self.live && !self.wayland,
+                ) {
                     Ok(r) => {
                         self.recording = Some(r);
                         self.mode(Mode::Opening);
@@ -682,8 +686,14 @@ impl App {
 
     fn tick(&mut self, os: &mut impl System) {
         self.collect_sources();
-        if self.last_time.elapsed() > Duration::from_secs(300) && !self.last_text.is_empty() {
+        if !self.last_text.is_empty() && self.last_time.elapsed() > Duration::from_secs(300) {
             self.last_text.clear();
+            // After a long suspend, an expired pending result must not be sent as
+            // an empty replacement that deletes the verified text in the editor.
+            if self.pending {
+                self.stop(os);
+                self.mode(Mode::Hidden);
+            }
             self.dirty = true;
         }
         if self.expires.is_some_and(|t| Instant::now() >= t) {
@@ -915,6 +925,18 @@ mod tests {
         assert!(a.last_text.is_empty());
     }
     #[test]
+    fn expired_pending_result_preserves_editor_text() {
+        let (mut a, mut os) = pending();
+        a.input = InputMode::Editable;
+        a.written = "При".into();
+        os.typed = "До | При".into();
+        a.last_time -= Duration::from_secs(301);
+        a.tick(&mut os);
+        assert_eq!(os.typed, "До | При");
+        assert!(a.last_text.is_empty() && !a.pending);
+        assert_eq!(a.mode, Mode::Hidden);
+    }
+    #[test]
     fn recovery_expires() {
         let (mut a, mut os) = pending();
         a.tick(&mut os);
@@ -995,8 +1017,9 @@ mod tests {
         let mut queued = None;
         let (mut writes, mut waits, mut age) = (0, 0, 0u64);
         for chunk in samples.chunks(640) {
-            speech.push(chunk);
-            (a.draft, a.confirmed) = speech.snapshot();
+            if let Some(snapshot) = speech.push_preview(chunk) {
+                (a.draft, a.confirmed) = snapshot;
+            }
             // Advance the editor clock in 40 ms frames without sleeping.
             age += 40;
             if age >= 360

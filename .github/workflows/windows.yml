@@ -1,0 +1,51 @@
+name: Windows x64
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+      - name: Check formatting
+        run: cargo +stable fmt --check
+      - name: Check code
+        run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - name: Test release build
+        run: cargo +stable test --release --locked --all-targets
+      - name: Build Windows application
+        run: cargo +stable build --release --locked --bin skvoza-voice
+      - name: Package portable application
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/skvoza-voice.exe, LICENSE, THIRD-PARTY.txt, assets/OFL.txt, assets/JetBrainsMono-OFL.txt, models/Silero-LICENSE -Destination dist
+          $hash = (Get-FileHash dist/skvoza-voice.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  skvoza-voice.exe" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          "https://github.com/$env:GITHUB_REPOSITORY/tree/$env:GITHUB_SHA" | Set-Content dist/SOURCE.txt -Encoding ascii
+          "Windows x64 SHA-256 `n`n    $hash" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SKVOZA-VOICE-Windows-x64
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30

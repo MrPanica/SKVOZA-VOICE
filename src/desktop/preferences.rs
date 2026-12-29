@@ -7,6 +7,7 @@ use super::{
     ui::{Canvas, paint},
 };
 use ab_glyph::{Font, FontRef, ScaleFont, VariableFont, point};
+use std::sync::LazyLock;
 use tiny_skia::{FillRule, LineCap, PathBuilder, Pixmap, Stroke, Transform};
 
 pub const WIDTH: u32 = 476;
@@ -477,35 +478,47 @@ pub fn input(a: &mut App, event: Input, x: f32, y: f32) -> Option<Action> {
 
 pub(super) struct Art {
     pub(super) cv: Canvas,
-    fonts: [FontRef<'static>; 4],
+    fonts: &'static [FontRef<'static>; 4],
 }
 impl Art {
     pub(super) fn new(w: u32, h: u32, scale: f32) -> Self {
-        let fonts = std::array::from_fn(|i| {
-            let bytes: &'static [u8] = if i == 3 {
-                include_bytes!("../../assets/JetBrainsMono.ttf")
-            } else {
-                include_bytes!("../../assets/Onest.ttf")
-            };
-            let mut f = FontRef::try_from_slice(bytes).unwrap();
-            f.set_variation(b"wght", [440., 565., 685., 560.][i]);
-            f
+        static FONTS: LazyLock<[FontRef<'static>; 4]> = LazyLock::new(|| {
+            std::array::from_fn(|i| {
+                let bytes: &'static [u8] = if i == 3 {
+                    include_bytes!("../../assets/JetBrainsMono.ttf")
+                } else {
+                    include_bytes!("../../assets/Onest.ttf")
+                };
+                let mut f = FontRef::try_from_slice(bytes).unwrap();
+                f.set_variation(b"wght", [440., 565., 685., 560.][i]);
+                f
+            })
         });
         Self {
             cv: Canvas::new(w, h, scale),
-            fonts,
+            fonts: &FONTS,
         }
     }
-    pub(super) fn text_width(&self, t: &str, sz: f32, weight: usize) -> f32 {
+    fn advances<'a>(
+        &'a self,
+        t: &'a str,
+        sz: f32,
+        weight: usize,
+    ) -> impl Iterator<Item = (usize, f32)> + 'a {
         let f = self.fonts[weight].as_scaled(sz * if weight == 3 { 1.32 } else { 1.25 });
         let mut width = 0.;
         let mut prior = None;
-        for ch in t.chars() {
+        t.char_indices().map(move |(offset, ch)| {
             let id = f.glyph_id(ch);
             width += f.h_advance(id) + prior.map_or(0., |p| f.kern(p, id));
             prior = Some(id);
-        }
-        width
+            (offset + ch.len_utf8(), width)
+        })
+    }
+    pub(super) fn text_width(&self, t: &str, sz: f32, weight: usize) -> f32 {
+        self.advances(t, sz, weight)
+            .last()
+            .map_or(0., |(_, width)| width)
     }
     pub(super) fn text(&mut self, t: &str, x: f32, y: f32, sz: f32, weight: usize, c: u32) {
         let s = self.cv.s;
@@ -582,16 +595,24 @@ impl Art {
         }
     }
     fn fit(&self, t: &str, sz: f32, font: usize, w: f32) -> String {
-        let mut v: String = t.chars().take(180).collect();
-        if self.text_width(&v, sz, font) <= w {
-            return v;
+        let available = w - self.text_width("…", sz, font);
+        let mut end = 0;
+        for (next, width) in self.advances(t, sz, font).take(180) {
+            if width > w {
+                return format!("{}…", &t[..end]);
+            }
+            if width <= available {
+                end = next;
+            }
+            if next == t.len() {
+                return t.to_owned();
+            }
         }
-        while !v.is_empty() && self.text_width(&v, sz, font) > w - self.text_width("…", sz, font)
-        {
-            v.pop();
+        if t.is_empty() {
+            String::new()
+        } else {
+            format!("{}…", &t[..end])
         }
-        v.push('…');
-        v
     }
     fn header(&mut self, a: &App) {
         self.text("SKVOZA VOICE", 27., 36., 25., 2, INK);
@@ -1069,6 +1090,17 @@ pub fn render(a: &App, s: f32) -> Pixmap {
 mod tests {
     use super::super::tests::Mock;
     use super::*;
+    #[test]
+    fn long_device_labels_fit_on_unicode_boundaries() {
+        let art = Art::new(1, 1, 1.);
+        let short = "Микрофон · USB";
+        assert_eq!(art.fit(short, 14., 1, art.text_width(short, 14., 1)), short);
+        assert_eq!(art.fit("", 14., 1, 80.), "");
+        let long = "Гарнітура 🎙 ".repeat(100);
+        let fit = art.fit(&long, 14., 1, 120.);
+        assert!(long.starts_with(fit.strip_suffix('…').unwrap()));
+        assert!(art.text_width(&fit, 14., 1) <= 120.);
+    }
     #[test]
     fn settings_interaction() {
         let mut os = Mock::default();

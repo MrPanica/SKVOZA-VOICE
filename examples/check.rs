@@ -1,29 +1,44 @@
 //! cargo run --release --example check -- sample.wav ru
+use skvoza_voice::{FileSpeech, LANG};
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = std::env::args().collect();
-    let mut wav = hound::WavReader::open(&args[1])?;
-    let spec = wav.spec();
-    assert_eq!(spec.bits_per_sample, 16);
-    let channels = spec.channels as usize;
-    let raw: Vec<_> = wav.samples::<i16>().collect::<Result<_, _>>()?;
-    let input: Vec<_> = raw
-        .chunks_exact(channels)
-        .map(|s| s.iter().map(|v| *v as f32).sum::<f32>() / (32768. * channels as f32))
-        .collect();
-    let lang = skvoza_voice::LANG
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let [path, lang] = args.as_slice() else {
+        return Err("Usage: check <audio.wav> <ru|en|uk>".into());
+    };
+    let lang = LANG
         .iter()
-        .position(|l| *l == args[2])
+        .position(|l| *lang == *l)
         .ok_or("ru / en / uk")?;
+    let mut wav = hound::WavReader::open(path)?;
+    let spec = wav.spec();
+    if spec.bits_per_sample != 16
+        || spec.sample_format != hound::SampleFormat::Int
+        || spec.channels == 0
+    {
+        return Err("Expected PCM16 WAV with at least one channel".into());
+    }
+    let duration = wav.duration() as f64 / spec.sample_rate as f64;
     let t = std::time::Instant::now();
-    skvoza_voice::models()?;
+    let mut speech = FileSpeech::new(spec.sample_rate, lang)?;
     eprintln!("Loaded in {:?}", t.elapsed());
     let t = std::time::Instant::now();
-    let text = skvoza_voice::transcribe(&input, spec.sample_rate, lang)?;
-    eprintln!(
-        "{:.2}s audio decoded in {:?}",
-        input.len() as f32 / spec.sample_rate as f32,
-        t.elapsed()
-    );
+    let mut mono = Vec::with_capacity(4096);
+    let mut samples = wav.samples::<i16>();
+    while let Some(sample) = samples.next() {
+        let mut sum = sample? as f32;
+        for _ in 1..spec.channels {
+            sum += samples.next().ok_or("Incomplete WAV frame")?? as f32;
+        }
+        mono.push(sum / (32768. * spec.channels as f32));
+        if mono.len() == 4096 {
+            speech.push(&mono);
+            mono.clear();
+        }
+    }
+    speech.push(&mono);
+    let text = speech.finish();
+    eprintln!("{duration:.2}s audio decoded in {:?}", t.elapsed());
     println!("{text}");
     Ok(())
 }

@@ -2,6 +2,10 @@
 
 **English** · [Русский](README.md)
 
+**MrPanica fork for Windows x64.** Open [GitHub Actions](https://github.com/MrPanica/SKVOZA-VOICE/actions/workflows/windows.yml), choose a successful run on `main` and download the `SKVOZA-VOICE-Windows-x64` artifact. Extract the archive and run `skvoza-voice.exe`. The archive includes a SHA-256 checksum and a link to the exact source revision.
+
+Disabling live typing skips interim recognition and processes complete phrases. Wording and punctuation can differ between modes. The bundled models and keyboard shortcut are unchanged.
+
 Press **Ctrl + Shift + Space**, speak, then press the shortcut again. SKVOZA VOICE types into the active text field on Windows, Linux and macOS. The bundled [TinyASR](https://github.com/dkaraush/tinyasr) model recognizes Russian, English and Ukrainian on your CPU. Dictation works offline.
 
 ## 💛 Support the author
@@ -18,7 +22,7 @@ You can also support the project directly with **USDT on Ethereum (ERC-20)**.
 
 ![Dictation indicator with a microphone, live audio level and timer](docs/dictation.gif)
 
-## Download SKVOZA VOICE 0.5.3
+## Original upstream release 0.5.3 without fork changes
 
 | Platform | Download |
 | --- | --- |

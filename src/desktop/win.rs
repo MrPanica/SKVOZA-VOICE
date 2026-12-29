@@ -70,7 +70,7 @@ fn anchor() -> POINT {
         p
     }
 }
-fn password_edit(hwnd: HWND) -> bool {
+fn blocked_edit(hwnd: HWND) -> bool {
     if hwnd.is_null() {
         return false;
     }
@@ -79,7 +79,7 @@ fn password_edit(hwnd: HWND) -> bool {
         let n = GetClassNameW(hwnd, name.as_mut_ptr(), 80);
         let class = String::from_utf16_lossy(&name[..n as usize]).to_lowercase();
         (class == "edit" || class.starts_with("richedit"))
-            && GetWindowLongW(hwnd, GWL_STYLE) & ES_PASSWORD != 0
+            && GetWindowLongW(hwnd, GWL_STYLE) & (ES_PASSWORD | ES_READONLY) != 0
     }
 }
 fn key_input(scan: u16, up: bool) -> INPUT {
@@ -170,6 +170,9 @@ impl System for Win {
         Ok(())
     }
     fn insert(&mut self, text: &str) -> Result<(), &'static str> {
+        if blocked_edit(gui_info().1.hwndFocus) {
+            return Err("Поле недоступно для ввода");
+        }
         send_inputs(&edit_inputs(0, text))
     }
 }
