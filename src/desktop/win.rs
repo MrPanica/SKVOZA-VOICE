@@ -14,6 +14,7 @@ use windows_sys::{
     core::w,
 };
 mod field;
+mod pairs;
 mod settings;
 #[cfg(test)]
 mod smoke;
@@ -117,10 +118,24 @@ impl System for Win {
             } else {
                 100
             };
-            if RegisterHotKey(self.hwnd, next, MOD_NOREPEAT | k.mods as u32, k.key as u32) == 0 {
-                return false;
+            let was_pair = self.reg.is_some_and(|(_, key)| key.modifier_pair());
+            if k.modifier_pair() {
+                if !was_pair && !pairs::listen(self.hwnd) {
+                    return false;
+                }
+            } else {
+                if RegisterHotKey(self.hwnd, next, MOD_NOREPEAT | k.mods as u32, k.key as u32) == 0
+                {
+                    return false;
+                }
+                if was_pair && !pairs::listen(null_mut()) {
+                    UnregisterHotKey(self.hwnd, next);
+                    return false;
+                }
             }
-            if let Some((old, _)) = self.reg.replace((next, k)) {
+            if let Some((old, chord)) = self.reg.replace((next, k))
+                && !chord.modifier_pair()
+            {
                 UnregisterHotKey(self.hwnd, old);
             }
             true
@@ -503,6 +518,7 @@ pub fn run() -> Result<(), String> {
         let mut msg = MSG::default();
         let mut timer = 0;
         let mut poll_drag = false;
+        let mut pair = pairs::Press::default();
         loop {
             a.tick(&mut os);
             if a.drag.is_none() && GetCapture() == hwnd {
@@ -542,13 +558,27 @@ pub fn run() -> Result<(), String> {
             let py = (msg.lParam >> 16) as i16 as i32;
             let (x, y) = (px as f32 / os.scale, py as f32 / os.scale);
             match msg.message {
+                WM_INPUT if msg.hwnd == hwnd => {
+                    // Raw input is enabled only for modifier-only shortcuts.
+                    // Always give Windows its foreground input cleanup pass.
+                    if let Some((_, key)) = os.reg.filter(|(_, k)| k.modifier_pair())
+                        && !a.prefs.capturing()
+                        && pair.raw(msg.lParam) == Some(key)
+                    {
+                        command = Some(Action::Toggle);
+                    }
+                    DefWindowProcW(hwnd, WM_INPUT, msg.wParam, msg.lParam);
+                }
                 _ if msg.hwnd == os.prefs.hwnd => {
                     command = os.prefs.event(&mut a, &msg);
                 }
                 WM_HOTKEY if msg.hwnd == hwnd => {
                     command = if msg.wParam == 90 {
                         Some(Action::Cancel)
-                    } else if os.reg.is_some_and(|(id, _)| msg.wParam == id as usize) {
+                    } else if os
+                        .reg
+                        .is_some_and(|(id, key)| !key.modifier_pair() && msg.wParam == id as usize)
+                    {
                         if a.prefs.capturing() {
                             Some(Action::Key(a.key))
                         } else {
@@ -649,9 +679,16 @@ pub fn run() -> Result<(), String> {
                 }
                 a.act(act, &mut os);
                 if matches!(act, Action::Key(_)) {
+                    pair = pairs::Press::default();
                     os.tray(NIM_MODIFY);
                 }
             }
+            if a.prefs.capturing() {
+                pair = pairs::Press::default();
+            }
+        }
+        if os.reg.is_some_and(|(_, k)| k.modifier_pair()) {
+            pairs::listen(null_mut());
         }
         os.tray(NIM_DELETE);
         DestroyWindow(hwnd);

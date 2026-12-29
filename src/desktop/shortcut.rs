@@ -21,7 +21,17 @@ pub fn preset(n: usize) -> Chord {
 }
 
 impl Chord {
+    #[cfg(windows)]
+    pub fn modifier_pair(self) -> bool {
+        // Canonical representation, independent of which key was pressed first.
+        matches!((self.mods, self.key), (CTRL | SHIFT, 164) | (CTRL, 16))
+    }
+
     pub fn valid(self) -> bool {
+        #[cfg(windows)]
+        if self.modifier_pair() {
+            return true;
+        }
         self.mods <= 15
             && !matches!(self.key,0|16..=18|91|92|160..=165|229|231)
             && (self.key <= 254 || (self.key == 256 && !cfg!(windows)))
@@ -56,6 +66,10 @@ impl Chord {
             }
         }
         let name = match self.key {
+            #[cfg(windows)]
+            164 => "Left Alt".into(),
+            #[cfg(windows)]
+            16 => "Shift".into(),
             48..=57 | 65..=90 => (self.key as u8 as char).to_string(),
             96..=105 => format!("Num {}", self.key - 96),
             112..=135 => format!("F{}", self.key - 111),

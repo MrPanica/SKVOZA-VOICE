@@ -143,6 +143,116 @@ unsafe fn chord(target: HWND, keys: &[u16]) {
     }
 }
 #[test]
+#[ignore = "interactive: check capture and raw input using two test-owned windows"]
+fn capture_and_trigger_ctrl_left_alt() {
+    use crate::desktop::{
+        preferences::{self, Input},
+        shortcut::CTRL,
+        tests::Mock,
+    };
+    let expected = Chord {
+        mods: CTRL,
+        key: VK_LMENU,
+    };
+    let mut a = App::new(&mut Mock::default());
+    a.act(Action::Settings, &mut Mock::default());
+    preferences::input(&mut a, Input::Down, 230., 282.);
+    preferences::input(&mut a, Input::Up, 230., 282.);
+    assert!(a.prefs.capturing());
+    unsafe {
+        let prior = GetForegroundWindow();
+        let module = GetModuleHandleW(null());
+        let mut prefs = settings::Window::new(module, null_mut()).unwrap();
+        prefs.sync(&mut a);
+        if !wait_until(240, || GetForegroundWindow() == prefs.hwnd)
+            && std::env::var("GOVORI_TEST_CLICK").as_deref() == Ok("1")
+        {
+            SetWindowPos(
+                prefs.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let mut point = POINT { x: 14, y: 170 };
+            ClientToScreen(prefs.hwnd, &mut point);
+            click_target(prefs.hwnd, point);
+        }
+        SetFocus(prefs.hwnd);
+        assert!(wait_until(1400, || GetForegroundWindow() == prefs.hwnd
+            && GetFocus() == prefs.hwnd));
+        chord(prefs.hwnd, &[VK_LCONTROL, VK_LMENU]);
+        let start = Instant::now();
+        let mut action = None;
+        while action.is_none() && start.elapsed() < Duration::from_secs(2) {
+            let mut m = MSG::default();
+            if PeekMessageW(&mut m, prefs.hwnd, 0, 0, PM_REMOVE) != 0 {
+                action = prefs.event(&mut a, &m);
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(action, Some(Action::Key(expected)));
+        a.act(action.unwrap(), &mut Mock::default());
+        assert_eq!(a.key, expected);
+        prefs.sync(&mut a);
+        if let Some(dir) = std::env::var_os("GOVORI_PREVIEW") {
+            preferences::render(&a, 1.)
+                .save_png(std::path::PathBuf::from(dir).join("ctrl-left-alt.png"))
+                .unwrap();
+        }
+        assert!(pairs::listen(prefs.hwnd));
+        let target = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            w!("EDIT"),
+            w!(""),
+            WS_POPUP | WS_BORDER | WS_VISIBLE,
+            80,
+            120,
+            400,
+            40,
+            null_mut(),
+            null_mut(),
+            module,
+            null(),
+        );
+        assert!(!target.is_null());
+        SetForegroundWindow(target);
+        SetFocus(target);
+        assert!(wait_until(1200, || GetForegroundWindow() == target
+            && GetFocus() == target));
+        let mut p = pairs::Press::default();
+        let mut received = Vec::new();
+        for keys in [[VK_LCONTROL, VK_LMENU], [VK_LMENU, VK_LCONTROL]] {
+            chord(target, &keys);
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(350) {
+                let mut m = MSG::default();
+                if PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) == 0 {
+                    std::thread::sleep(Duration::from_millis(5));
+                } else {
+                    if m.hwnd == prefs.hwnd
+                        && m.message == WM_INPUT
+                        && let Some(key) = p.raw(m.lParam)
+                    {
+                        received.push(key);
+                    }
+                    DispatchMessageW(&m);
+                }
+            }
+        }
+        assert!(pairs::listen(null_mut()));
+        DestroyWindow(target);
+        if !prior.is_null() {
+            SetForegroundWindow(prior);
+        }
+        assert_eq!(received, [expected, expected]);
+    }
+}
+
+#[test]
 #[ignore = "interactive, set GOVORI_TEST_WAV to Russian PCM16 WAV"]
 fn type_in_native_edit() {
     exercise(false);

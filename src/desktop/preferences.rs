@@ -844,6 +844,8 @@ impl Art {
             self.text(
                 if capturing {
                     "Esc для отмены"
+                } else if cfg!(windows) && matches!(a.key.key, 16 | 164) {
+                    "Отпустите обе клавиши"
                 } else {
                     "Старт и остановка"
                 },
@@ -855,7 +857,11 @@ impl Art {
             );
             self.field(a, Action::Capture, HOTKEY, capturing);
             if capturing {
-                self.center("Нажмите клавиши…", HOTKEY, 14., 3, tint);
+                if cfg!(windows) {
+                    self.center("Нажмите и отпустите", HOTKEY, 14., 3, tint);
+                } else {
+                    self.center("Нажмите клавиши…", HOTKEY, 14., 3, tint);
+                }
             } else {
                 let label = match &a.portal_label {
                     Some(t) if t.is_empty() => "Назначить…".into(),

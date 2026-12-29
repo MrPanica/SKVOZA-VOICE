@@ -132,6 +132,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 
 pub(super) struct Window {
     pub hwnd: HWND,
+    pair: pairs::Press,
     scale: f32,
     shown: bool,
     last_size: (i32, i32),
@@ -184,6 +185,7 @@ impl Window {
             );
             Ok(Self {
                 hwnd,
+                pair: pairs::Press::default(),
                 scale: 1.,
                 shown: false,
                 last_size: (0, 0),
@@ -191,6 +193,9 @@ impl Window {
         }
     }
     pub fn sync(&mut self, a: &mut App) {
+        if !a.prefs.capturing() {
+            self.pair = pairs::Press::default();
+        }
         unsafe {
             if !a.prefs.open {
                 if self.shown {
@@ -275,8 +280,27 @@ impl Window {
             UpdateWindow(self.hwnd);
         }
     }
-    pub fn event(&self, a: &mut App, m: &MSG) -> Option<Action> {
+    pub fn event(&mut self, a: &mut App, m: &MSG) -> Option<Action> {
         unsafe {
+            if matches!(m.message, WM_KILLFOCUS | WM_CANCELMODE) {
+                self.pair = pairs::Press::default();
+            }
+            if a.prefs.capturing()
+                && matches!(
+                    m.message,
+                    WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
+                )
+            {
+                let up = matches!(m.message, WM_KEYUP | WM_SYSKEYUP);
+                let extended = m.lParam & (1 << 24) != 0;
+                let scan = ((m.lParam >> 16) & 0xff) as u16;
+                if let Some(chord) = self.pair.update(m.wParam as u16, scan, extended, up) {
+                    return prefs::input(a, Input::Keys(chord), 0., 0.);
+                }
+                if up {
+                    return None;
+                }
+            }
             let x = (m.lParam as i16) as f32 / self.scale;
             let y = ((m.lParam >> 16) as i16) as f32 / self.scale;
             let event = match m.message {

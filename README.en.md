@@ -4,7 +4,9 @@
 
 **MrPanica fork for Windows x64.** Open [GitHub Actions](https://github.com/MrPanica/SKVOZA-VOICE/actions/workflows/windows.yml), choose a successful run on `main` and download the `SKVOZA-VOICE-Windows-x64` artifact. Extract the archive and run `skvoza-voice.exe`. The archive includes a SHA-256 checksum and a link to the exact source revision.
 
-Disabling live typing skips interim recognition and processes complete phrases. Wording and punctuation can differ between modes. The bundled models and keyboard shortcut are unchanged.
+Disabling live typing skips interim recognition and processes complete phrases. Wording and punctuation can differ between modes.
+
+**Ctrl + Left Alt on Windows.** Click the shortcut in Settings, hold Ctrl and left Alt in either order, then release both keys. The field will show `Ctrl + Left Alt`. Ctrl + Shift and Shift + Left Alt also work. Dictation toggles once on release. Adding another key, as in Ctrl + Alt + K, cancels the gesture. Right Alt (AltGr) is excluded from these pairs. System shortcuts, including keyboard layout switching, remain active.
 
 Press **Ctrl + Shift + Space**, speak, then press the shortcut again. SKVOZA VOICE types into the active text field on Windows, Linux and macOS. The bundled [TinyASR](https://github.com/dkaraush/tinyasr) model recognizes Russian, English and Ukrainian on your CPU. Dictation works offline.
 
