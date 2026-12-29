@@ -253,6 +253,105 @@ fn capture_and_trigger_ctrl_left_alt() {
 }
 
 #[test]
+#[ignore = "interactive: set GOVORI_TEST_WAV and SKVOZA_EXPECTED for a short English PCM16 clip"]
+fn hold_to_dictate() {
+    let expected = std::env::var("SKVOZA_EXPECTED").unwrap();
+    assert!(std::env::var_os("GOVORI_TEST_WAV").is_some());
+    unsafe {
+        assert!(
+            FindWindowW(WINDOW, null()).is_null(),
+            "Exit the existing instance first"
+        );
+        let prior = GetForegroundWindow();
+        let handle = std::thread::spawn(|| {
+            run_app(|a, os| {
+                a.act(Action::Language(1), os);
+                a.act(
+                    Action::Key(Chord {
+                        mods: 2,
+                        key: VK_LMENU,
+                    }),
+                    os,
+                );
+                a.act(Action::Hold(true), os);
+                assert!(a.hold && a.bound && a.key.key == VK_LMENU);
+            })
+        });
+        assert!(wait_until(4000, || !FindWindowW(WINDOW, null()).is_null()));
+        let panel = FindWindowW(WINDOW, null());
+        wait_until(300, || false);
+        let target = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            w!("EDIT"),
+            w!(""),
+            WS_POPUP | WS_BORDER | WS_VISIBLE | ES_AUTOHSCROLL as u32,
+            75,
+            120,
+            670,
+            52,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        assert!(!target.is_null());
+        SetForegroundWindow(target);
+        SetFocus(target);
+        if !wait_until(220, || {
+            GetForegroundWindow() == target && GetFocus() == target
+        }) && std::env::var("GOVORI_TEST_CLICK").as_deref() == Ok("1")
+        {
+            click_target(target, POINT { x: 120, y: 140 });
+        }
+        assert!(wait_until(1200, || GetForegroundWindow() == target
+            && GetFocus() == target));
+        let hot = [VK_LCONTROL, VK_LMENU];
+        chord(target, &hot);
+        assert!(
+            !wait_until(350, || IsWindowVisible(panel) != 0),
+            "tap started capture"
+        );
+        let keys = |up: bool| {
+            let mut k = hot;
+            if up {
+                k.reverse();
+            }
+            let batch = k.map(|key| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: key,
+                        dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                        ..Default::default()
+                    },
+                },
+            });
+            SendInput(2, batch.as_ptr(), size_of::<INPUT>() as i32)
+        };
+        assert_eq!(GetForegroundWindow(), target);
+        assert_eq!(GetFocus(), target);
+        let pressed = keys(false);
+        let started = wait_until(1800, || IsWindowVisible(panel) != 0);
+        wait_until(620, || false);
+        let steady = IsWindowVisible(panel) != 0 && GetWindowTextLengthW(target) == 0;
+        let released = keys(true);
+        assert_eq!((pressed, released), (2, 2));
+        assert!(started && steady, "did not stay in hold mode");
+        assert!(wait_until(5000, || IsWindowVisible(panel) == 0
+            && GetWindowTextLengthW(target) > 0));
+        let mut buf = [0; 512];
+        let n = GetWindowTextW(target, buf.as_mut_ptr(), 512);
+        assert_eq!(String::from_utf16_lossy(&buf[..n as usize]), expected);
+        PostMessageW(panel, WM_CLOSE, 0, 0);
+        DestroyWindow(target);
+        if !prior.is_null() {
+            SetForegroundWindow(prior);
+        }
+        handle.join().unwrap().unwrap();
+    }
+}
+
+#[test]
 #[ignore = "interactive, set GOVORI_TEST_WAV to Russian PCM16 WAV"]
 fn type_in_native_edit() {
     exercise(false);

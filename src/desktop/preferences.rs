@@ -8,11 +8,13 @@ use super::{
 };
 use ab_glyph::{Font, FontRef, ScaleFont, VariableFont, point};
 use std::sync::LazyLock;
-use tiny_skia::{FillRule, LineCap, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{LineCap, PathBuilder, Pixmap, Stroke, Transform};
 
+pub(super) mod archive;
 pub const WIDTH: u32 = 476;
 const PROMPT_HEIGHT: u32 = 56;
-pub(super) const BASE: u32 = 594 + PROMPT_HEIGHT;
+const RECORDING_HEIGHT: u32 = if cfg!(windows) { 112 } else { 0 };
+pub(super) const BASE: u32 = 594 + PROMPT_HEIGHT + RECORDING_HEIGHT;
 const INK: u32 = 0xf3f4f5;
 pub(super) const PAPER: u32 = 0x17191c;
 pub(super) const MINT: u32 = 0x89e6c1;
@@ -83,10 +85,12 @@ enum Edit {
     Capture,
     Hex(String),
     Mics(usize),
+    Limit(String),
 }
 
 #[derive(Default)]
 pub struct Panel {
+    pub(super) archive: archive::View,
     pub open: bool,
     pub raise: bool,
     over: Option<Action>,
@@ -100,7 +104,7 @@ impl Panel {
     }
     #[cfg(target_os = "macos")]
     pub fn editing(&self) -> bool {
-        matches!(self.edit, Edit::Capture | Edit::Hex(_))
+        matches!(self.edit, Edit::Capture | Edit::Hex(_) | Edit::Limit(_))
     }
     pub fn stop_capture(&mut self) {
         self.edit = Edit::Idle;
@@ -160,6 +164,9 @@ fn extra(a: &App) -> u32 {
     }
 }
 pub fn height(a: &App) -> u32 {
+    if a.prefs.archive.open {
+        return archive::HEIGHT;
+    }
     base_height(a)
         + extra(a)
         + if a.pinned.is_some() && a.has_strip {
@@ -173,6 +180,9 @@ fn language(i: usize) -> Area {
 }
 fn controls(a: &App) -> Vec<(Action, Area)> {
     use Action::*;
+    if a.prefs.archive.open {
+        return archive::controls(a);
+    }
     let mut list = vec![(Microphones, INPUT)];
     if let Edit::Mics(selected) = a.prefs.edit {
         let first = selected / VISIBLE * VISIBLE;
@@ -198,12 +208,17 @@ fn controls(a: &App) -> Vec<(Action, Area)> {
     if !a.wayland || a.portal_label.is_some() {
         list.push((Capture, HOTKEY));
     }
-    if !a.wayland {
+    if !a.wayland && !a.hold_mode() {
         list.push((Live(!a.live), [26., 323., 424., 57.]));
     }
     if a.has_strip {
         list.push((CopyPrompt(!a.copy_prompt), [26., 381., 424., 56.]));
     }
+    #[cfg(windows)]
+    list.extend([
+        (Hold(!a.hold), [26., 437., 424., 56.]),
+        (Duck(!a.duck), [26., 493., 424., 56.]),
+    ]);
     let y = palette_y(a);
     list.push((Login(!a.login), [26., y - 117., 424., 46.]));
     for (i, &color) in PALETTE.iter().enumerate() {
@@ -218,8 +233,7 @@ fn controls(a: &App) -> Vec<(Action, Area)> {
     }
     let y = height(a) as f32 - 50.;
     list.extend([
-        (Vpn, [19., y + 1., 137., 38.]),
-        (Telegram, [162., y + 1., 122., 38.]),
+        (History, [20., y, 260., 40.]),
         (Quit, [359., y + 1., 99., 38.]),
         (Dismiss, [428., 8., 40., 38.]),
     ]);
@@ -232,6 +246,13 @@ pub fn draggable(x: f32, y: f32) -> bool {
     (0.0..70.).contains(&y) && !inside([428., 8., 40., 38.], x, y)
 }
 fn same(a: Action, b: Action) -> bool {
+    #[cfg(windows)]
+    if matches!(
+        (a, b),
+        (Action::Hold(_), Action::Hold(_)) | (Action::Duck(_), Action::Duck(_))
+    ) {
+        return true;
+    }
     a == b
         || matches!(
             (a, b),
@@ -243,6 +264,9 @@ fn same(a: Action, b: Action) -> bool {
 fn activate(a: &mut App, act: Action) -> Option<Action> {
     use Action::*;
     a.dirty = true;
+    if matches!(act, Archive(_)) {
+        return Some(act);
+    }
     match act {
         #[cfg(target_os = "linux")]
         Capture if a.wayland => {
@@ -294,6 +318,12 @@ fn raw_key(a: &mut App, key: Chord) -> Option<Action> {
     a.dirty = true;
     if key.key == 27 && key.mods == 0 {
         return input(a, Escape, 0., 0.);
+    }
+    if a.prefs.archive.open
+        && !a.prefs.archive.confirming()
+        && matches!(a.prefs.edit, Edit::Limit(_))
+    {
+        return archive::type_limit(a, key);
     }
     if a.prefs.capturing() {
         if key.key == 8 && key.mods == 0 {
@@ -360,6 +390,14 @@ pub fn input(a: &mut App, event: Input, x: f32, y: f32) -> Option<Action> {
     }
     if let Keys(k) = event {
         return raw_key(a, k);
+    }
+    if a.prefs.archive.open {
+        if event == Escape {
+            return Some(Action::Archive(archive::Command::Back));
+        }
+        if matches!(event, WheelUp | WheelDown) {
+            return Some(Action::Archive(archive::Command::Page(event == WheelDown)));
+        }
     }
     if event == Escape {
         if a.prefs.edit == Edit::Idle {
@@ -564,15 +602,6 @@ impl Art {
             c,
         );
     }
-    fn fill(&mut self, p: PathBuilder, c: u32) {
-        self.cv.pix.fill_path(
-            &p.finish().unwrap(),
-            &paint(c),
-            FillRule::Winding,
-            Transform::from_scale(self.cv.s, self.cv.s),
-            None,
-        );
-    }
     pub(super) fn stroke(&mut self, p: PathBuilder, w: f32, c: u32) {
         self.cv.pix.stroke_path(
             &p.finish().unwrap(),
@@ -615,7 +644,18 @@ impl Art {
         }
     }
     fn header(&mut self, a: &App) {
-        self.text("SKVOZA VOICE", 27., 36., 25., 2, INK);
+        self.text(
+            if a.prefs.archive.open {
+                "История диктовок"
+            } else {
+                "SKVOZA VOICE"
+            },
+            27.,
+            36.,
+            25.,
+            2,
+            INK,
+        );
         self.cv.rect([28., 70., 420., 1.], 0., EDGE);
         self.link(a, Action::Dismiss, [432., 11., 32., 32.]);
         self.cv.line(&[(443., 22.), (453., 32.)], 1.6, SECONDARY);
@@ -844,6 +884,8 @@ impl Art {
             self.text(
                 if capturing {
                     "Esc для отмены"
+                } else if a.hold_mode() {
+                    "Зажмите для записи"
                 } else if cfg!(windows) && matches!(a.key.key, 16 | 164) {
                     "Отпустите обе клавиши"
                 } else {
@@ -909,9 +951,18 @@ impl Art {
                 SECONDARY,
             );
         } else {
-            self.text("Вводить по ходу речи", 28., 344., 15., 1, INK);
             self.text(
-                if a.live {
+                "Вводить по ходу речи",
+                28.,
+                344.,
+                15.,
+                1,
+                if a.hold_mode() { SECONDARY } else { INK },
+            );
+            self.text(
+                if a.hold_mode() {
+                    "При удержании текст появится после отпускания."
+                } else if a.live {
                     "Слова появляются прямо в поле ввода."
                 } else {
                     "Вся фраза вводится после остановки."
@@ -922,7 +973,12 @@ impl Art {
                 0,
                 SECONDARY,
             );
-            self.switch(a, Action::Live(!a.live), a.live, 354.);
+            if a.hold_mode() {
+                self.cv.rect([402., 341., 46., 26.], 13., EDGE);
+                self.cv.rect([405., 344., 20., 20.], 10., SECONDARY);
+            } else {
+                self.switch(a, Action::Live(!a.live), a.live, 354.);
+            }
         }
         if a.has_strip {
             self.text("Предлагать копирование", 28., 400., 15., 1, INK);
@@ -939,6 +995,33 @@ impl Art {
                 SECONDARY,
             );
             self.switch(a, Action::CopyPrompt(!a.copy_prompt), a.copy_prompt, 410.);
+        }
+        #[cfg(windows)]
+        {
+            self.text("Запись при удержании", 28., 456., 15., 1, INK);
+            self.text(
+                if a.hold {
+                    "Отпустите клавиши, чтобы завершить запись."
+                } else {
+                    "Повторное нажатие завершает запись."
+                },
+                28.,
+                478.,
+                13.,
+                0,
+                SECONDARY,
+            );
+            self.switch(a, Action::Hold(!a.hold), a.hold, 466.);
+            self.text("Приглушать другие звуки", 28., 512., 15., 1, INK);
+            self.text(
+                "На время записи до 20% от текущей громкости.",
+                28.,
+                534.,
+                13.,
+                0,
+                SECONDARY,
+            );
+            self.switch(a, Action::Duck(!a.duck), a.duck, 522.);
         }
         let y = palette_y(a);
         self.text("Запускать при входе в систему", 28., y - 95., 15., 1, INK);
@@ -1033,34 +1116,45 @@ impl Art {
     fn footer(&mut self, a: &App) {
         let y = height(a) as f32 - 30.;
         self.cv.rect([0., y - 31., 476., 1.], 0., EDGE);
-        self.link(a, Action::Vpn, [19., y - 19., 137., 38.]);
-        let mut shield = PathBuilder::new();
-        shield.move_to(29., y - 6.);
-        shield.line_to(37., y - 9.);
-        shield.line_to(45., y - 6.);
-        shield.line_to(45., y);
-        shield.quad_to(45., y + 6., 37., y + 10.);
-        shield.quad_to(29., y + 6., 29., y);
-        shield.close();
-        self.stroke(shield, 1.55, SECONDARY);
-        self.cv.line(
-            &[(40., y - 3.5), (34., y), (40., y), (34.5, y + 3.5)],
-            1.35,
-            SECONDARY,
+        let area = [20., y - 20., 260., 40.];
+        self.link(a, Action::History, area);
+        let tint = a.tint();
+        let mut clock = PathBuilder::new();
+        clock.push_circle(39., y, 8.5);
+        self.stroke(clock, 1.55, tint);
+        self.cv
+            .line(&[(39., y - 4.5), (39., y), (42.5, y + 2.)], 1.6, tint);
+        self.text("История диктовок", 57., y, 14., 1, INK);
+        let count = if a.history.error.is_some() {
+            "!".into()
+        } else if a.history.enabled {
+            a.history.items.len().to_string()
+        } else {
+            "Выкл".into()
+        };
+        let badge = [196., y - 11., 48., 22.];
+        self.cv.rect(
+            badge,
+            7.,
+            if a.history.enabled {
+                mix(PAPER, tint, 0.12)
+            } else {
+                SOFT
+            },
         );
-        self.text("SKVOZA VPN", 53., y, 13.5, 1, INK);
-        self.link(a, Action::Telegram, [162., y - 19., 122., 38.]);
-        self.cv.rect([171., y - 10., 20., 20.], 10., SECONDARY);
-        let mut plane = PathBuilder::new();
-        plane.move_to(174.6, y - 0.1);
-        plane.line_to(187., y - 5.);
-        plane.line_to(184.8, y + 5.6);
-        plane.line_to(179.4, y + 1.6);
-        plane.line_to(184., y - 2.7);
-        plane.line_to(178.1, y + 0.9);
-        plane.close();
-        self.fill(plane, PAPER);
-        self.text("@cors_ai", 198., y, 14., 1, INK);
+        self.center(
+            &count,
+            badge,
+            12.,
+            1,
+            if a.history.error.is_some() {
+                WARNING
+            } else if a.history.enabled {
+                tint
+            } else {
+                SECONDARY
+            },
+        );
         self.link(a, Action::Quit, [359., y - 19., 99., 38.]);
         self.text("Выйти", 373., y, 14., 1, SECONDARY);
         self.cv.line(
@@ -1086,6 +1180,10 @@ pub fn render(a: &App, s: f32) -> Pixmap {
     let mut art = Art::new(WIDTH, height(a), s);
     art.cv.pix.fill(super::ui::color(PAPER));
     art.header(a);
+    if a.prefs.archive.open {
+        archive::render(&mut art, a);
+        return art.cv.pix;
+    }
     art.body(a);
     art.footer(a);
     art.dropdown(a);
@@ -1155,8 +1253,9 @@ mod tests {
         a.act(Action::Settings, &mut os);
         a.pinned = Some((78, 120));
         assert_eq!(height(&a), BASE + 48);
-        input(&mut a, Input::Down, 401., 607.);
-        let reset = input(&mut a, Input::Up, 401., 607.).unwrap();
+        let reset_y = palette_y(&a) + 51.;
+        input(&mut a, Input::Down, 401., reset_y);
+        let reset = input(&mut a, Input::Up, 401., reset_y).unwrap();
         assert_eq!(reset, Action::ResetPosition);
         a.act(reset, &mut os);
         assert!(a.pinned.is_none());
@@ -1175,10 +1274,11 @@ mod tests {
         assert_eq!(act, Action::CopyPrompt(true));
         a.act(act, &mut os);
         assert!(a.copy_prompt && !a.login);
-        let act = click(&mut a, 164., 556.).unwrap();
+        let y = palette_y(&a);
+        let act = click(&mut a, 164., y).unwrap();
         a.act(act, &mut os);
         assert_eq!(a.accent, PALETTE[3]);
-        assert!(click(&mut a, 376., 558.).is_none());
+        assert!(click(&mut a, 376., y + 2.).is_none());
         for v in b"1100AA" {
             if let Some(action) = input(
                 &mut a,
@@ -1194,7 +1294,7 @@ mod tests {
         }
         assert_eq!(a.accent, 0x1100aa);
         assert!(luminance(a.tint()) >= 0.36);
-        let act = click(&mut a, 420., 461.).unwrap();
+        let act = click(&mut a, 420., y - 95.).unwrap();
         a.act(act, &mut os);
         assert!(a.login);
         a.sources = (0..9)
@@ -1213,6 +1313,101 @@ mod tests {
         a.act(open, &mut os);
         assert!(click(&mut a, 374., 351.).is_none());
         assert!(matches!(a.prefs.edit, Edit::Mics(0)));
+    }
+    #[test]
+    fn history_browser_and_limit_controls() {
+        let mut os = Mock::default();
+        let mut a = App::new(&mut os);
+        a.act(Action::Settings, &mut os);
+        let click = |a: &mut App, os: &mut Mock, x: f32, y: f32| {
+            input(a, Input::Down, x, y);
+            if let Some(action) = input(a, Input::Up, x, y) {
+                a.act(action, os);
+            }
+        };
+        let bottom = height(&a) as f32 - 30.;
+        click(&mut a, &mut os, 88., bottom);
+        assert!(a.prefs.archive.open && !a.history.enabled);
+        click(&mut a, &mut os, 420., 104.);
+        assert!(a.history.enabled);
+        for _ in 0..2 {
+            for text in [
+                "Завтра в три часа встреча в офисе.",
+                "Купить кофе, молоко и свежий хлеб.",
+                "Пожалуйста, пришли мне последнюю версию документа до пятницы.",
+                "Напомни позвонить в мастерскую.",
+                "Проверка голосового ввода. Всё работает.",
+            ] {
+                a.history.push(text);
+            }
+        }
+        if let Some(dir) = std::env::var_os("GOVORI_PREVIEW") {
+            render(&a, 1.)
+                .save_png(std::path::PathBuf::from(dir).join("history.png"))
+                .unwrap();
+        }
+        input(&mut a, Input::Move, 393., 266.);
+        assert_eq!(
+            a.prefs.over,
+            Some(Action::Archive(archive::Command::Copy(0)))
+        );
+        if let Some(dir) = std::env::var_os("GOVORI_PREVIEW") {
+            render(&a, 1.)
+                .save_png(std::path::PathBuf::from(dir).join("history-tip.png"))
+                .unwrap();
+        }
+        click(&mut a, &mut os, 393., 266.);
+        input(&mut a, Input::Move, 434., 266.);
+        assert_eq!(
+            a.prefs.over,
+            Some(Action::Archive(archive::Command::Remove(0)))
+        );
+        click(&mut a, &mut os, 430., 590.);
+        click(&mut a, &mut os, 110., 250.);
+        assert!(
+            controls(&a)
+                .iter()
+                .any(|(act, _)| *act == Action::Archive(archive::Command::Copy(5)))
+        );
+        click(&mut a, &mut os, 57., 651.);
+        click(&mut a, &mut os, 324., 162.);
+        for key in [54, 13] {
+            if let Some(action) = input(&mut a, Input::Keys(Chord { key, mods: 0 }), 0., 0.) {
+                a.act(action, &mut os);
+            }
+        }
+        assert!(a.prefs.archive.confirming());
+        click(&mut a, &mut os, 375., 650.);
+        assert_eq!(a.history.limit, 6);
+        assert_eq!(a.history.items.len(), 6);
+        assert!(a.config().contains("history 1\nhistory_limit 6\n"));
+        click(&mut a, &mut os, 410., 100.);
+        a.history.push("Не добавлять");
+        assert!(!a.history.enabled && a.history.items.len() == 6);
+        click(&mut a, &mut os, 400., 650.);
+        click(&mut a, &mut os, 400., 650.);
+        assert!(a.history.items.is_empty());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_recording_options_are_opt_in() {
+        let mut os = Mock::default();
+        let mut a = App::new(&mut os);
+        assert!(!a.hold && !a.duck);
+        a.act(Action::Settings, &mut os);
+        for y in [466., 522.] {
+            input(&mut a, Input::Down, 415., y);
+            let action = input(&mut a, Input::Up, 415., y).unwrap();
+            a.act(action, &mut os);
+        }
+        assert!(a.hold && a.duck);
+        assert!(a.config().contains("hold 1\nduck 1\n"));
+        a.key = Chord { mods: 2, key: 164 };
+        if let Some(dir) = std::env::var_os("GOVORI_PREVIEW") {
+            render(&a, 1.)
+                .save_png(std::path::PathBuf::from(dir).join("hold.png"))
+                .unwrap();
+        }
     }
     #[test]
     fn settings_pixels() {

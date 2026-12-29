@@ -6,21 +6,9 @@
 
 Disabling live typing skips interim recognition and processes complete phrases. Wording and punctuation can differ between modes.
 
-**Ctrl + Left Alt on Windows.** Click the shortcut in Settings, hold Ctrl and left Alt in either order, then release both keys. The field will show `Ctrl + Left Alt`. Ctrl + Shift and Shift + Left Alt also work. Dictation toggles once on release. Adding another key, as in Ctrl + Alt + K, cancels the gesture. Right Alt (AltGr) is excluded from these pairs. System shortcuts, including keyboard layout switching, remain active.
+**Ctrl + Left Alt on Windows.** Click the shortcut in Settings, hold Ctrl and left Alt in either order, then release both keys. The field will show `Ctrl + Left Alt`. Ctrl + Shift and Shift + Left Alt also work. In toggle mode, dictation switches once on release. Adding another key, as in Ctrl + Alt + K, cancels the gesture. Right Alt (AltGr) is excluded from these pairs. System shortcuts, including keyboard layout switching, remain active.
 
 Press **Ctrl + Shift + Space**, speak, then press the shortcut again. SKVOZA VOICE types into the active text field on Windows, Linux and macOS. The bundled [TinyASR](https://github.com/dkaraush/tinyasr) model recognizes Russian, English and Ukrainian on your CPU. Dictation works offline.
-
-## 💛 Support the author
-
-A **SKVOZA VPN** subscription helps fund development of SKVOZA VOICE. It includes unlimited VPN traffic, servers for accessing Google Gemini, and a separate data allowance for connections on networks restricted by allowlists.
-
-[**Get a subscription**](https://skvoza.online/buy) · [**Try it free on Telegram**](https://t.me/SkvozaBot) · [Author on Telegram · @cors_ai](https://t.me/cors_ai)
-
-You can also support the project directly with **USDT on Ethereum (ERC-20)**.
-
-```text
-0xa27E0ABB5d839eBdf72B714682c489DE5447965b
-```
 
 ![Dictation indicator with a microphone, live audio level and timer](docs/dictation.gif)
 
@@ -61,6 +49,14 @@ Click the tray icon or the menu bar icon to reopen settings. Changes apply immed
 | Запускать при входе в систему | Start at login for your user account. Off by default. Turn it off before moving the app and back on from the new location. |
 | Цвет акцента | Select a preset or type a six-digit hex color for the controls and recording indicator. |
 
+## Recording and history
+
+- **Запись при удержании** on Windows records while the shortcut is held. A pair of modifiers needs a 180 ms hold. Wait for the microphone indicator, speak, then release the keys to insert the final text. Esc cancels.
+- **Приглушать другие звуки** on Windows lowers active playback sessions to 20% of their previous volume. Stopping or cancelling restores the previous levels unless you changed them manually.
+- **История диктовок** in Settings or the tray opens local history. Enable saving and set the limit from 1 to 1000 (default 30). Click a transcript to expand it. Hover over the copy and trash icons to see their labels. Turning saving off keeps existing entries available. Select **Очистить историю** to remove them all.
+
+![Dictation history](docs/history.png)
+
 ## Windows 10 and 11 · x64
 
 Run the downloaded EXE or extract the ZIP and open **SKVOZA VOICE.exe**. No installation or administrator privileges are required. Allow desktop apps to use your microphone. Normal dictation leaves the clipboard intact.
@@ -83,7 +79,7 @@ Extract the ZIP and move **SKVOZA VOICE.app** to Applications. Grant microphone 
 
 ## Privacy and text entry
 
-The microphone opens when you start recording. A session lasts up to about five minutes. The app keeps the latest transcript in memory for up to five minutes for the copy action. It does not archive recordings or transcripts on disk. Your editor and clipboard manager may keep their own history.
+The microphone opens when you start recording. A session lasts up to about five minutes. The app keeps the latest transcript in memory for up to five minutes for the copy action. Audio is never archived. Optional text history is disabled by default. When enabled, completed transcripts are stored in `history.dat` next to the settings file, protected by user-scoped DPAPI on Windows or file permissions 0600 on Linux and macOS. Your editor and clipboard manager may keep their own history.
 
 In compatible Windows and macOS fields, the app reads the active text to check the caret and safely revise recent words. Other editors may receive only confirmed phrases. If verification fails, copy the last dictation from the tray and review any text already typed before pasting. A selection can be replaced by the first insertion. Avoid dictating into password fields.
 

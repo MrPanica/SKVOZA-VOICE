@@ -1,4 +1,5 @@
 mod audio;
+mod history;
 mod shortcut;
 mod startup;
 use shortcut::{Chord, preset};
@@ -46,8 +47,12 @@ enum Action {
     Live(bool),
     CopyPrompt(bool),
     Copy,
-    Vpn,
-    Telegram,
+    #[cfg(windows)]
+    Hold(bool),
+    #[cfg(windows)]
+    Duck(bool),
+    History,
+    Archive(preferences::archive::Command),
     Quit,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -215,6 +220,11 @@ struct App {
     bound: bool,
     live: bool,
     copy_prompt: bool,
+    #[cfg(windows)]
+    hold: bool,
+    #[cfg(windows)]
+    duck: bool,
+    history: history::History,
     wayland: bool,
     portal_label: Option<String>,
     #[cfg(target_os = "linux")]
@@ -241,6 +251,16 @@ struct App {
     hover: Option<Action>,
 }
 impl App {
+    fn hold_mode(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.hold
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
     fn new(os: &mut impl System) -> Self {
         let (data, first) = prefs_path()
             .as_deref()
@@ -272,6 +292,14 @@ impl App {
             bound,
             live,
             copy_prompt: read_copy_prompt(&data),
+            #[cfg(windows)]
+            hold: option(&data, "hold ") == Some("1"),
+            #[cfg(windows)]
+            duck: option(&data, "duck ") == Some("1"),
+            history: history::History::load(
+                &data,
+                prefs_path().map(|p| p.with_file_name("history.dat")),
+            ),
             wayland,
             portal_label: None,
             #[cfg(target_os = "linux")]
@@ -354,6 +382,15 @@ impl App {
         } else {
             "copy_prompt 0\n"
         });
+        #[cfg(windows)]
+        data.push_str(&format!(
+            "hold {}\nduck {}\n",
+            self.hold as u8, self.duck as u8
+        ));
+        data.push_str(&format!(
+            "history {}\nhistory_limit {}\n",
+            self.history.enabled as u8, self.history.limit
+        ));
         if !self.source.id.is_empty() {
             data.push_str(&format!(
                 "source {}\nname {}\n",
@@ -366,9 +403,7 @@ impl App {
     fn save(&mut self) {
         self.status.clear();
         if let Some(p) = prefs_path()
-            && std::fs::create_dir_all(p.parent().unwrap())
-                .and_then(|_| std::fs::write(p, self.config()))
-                .is_err()
+            && history::write_atomic(&p, self.config().as_bytes()).is_err()
         {
             if self.mode.active() {
                 self.status = "Не удалось сохранить положение индикатора".into();
@@ -481,7 +516,16 @@ impl App {
         self.dirty = true;
         match a {
             Settings if !self.mode.active() => {
+                self.prefs.close();
                 self.show_preferences();
+            }
+            History if !self.mode.active() => {
+                self.prefs.close();
+                self.prefs.show();
+                self.prefs.archive.open = true;
+            }
+            Archive(cmd) if !self.mode.active() && self.prefs.archive.open => {
+                preferences::archive::act(self, os, cmd);
             }
             Dismiss => self.prefs.close(),
             ResetPosition if !self.mode.active() => {
@@ -524,7 +568,7 @@ impl App {
                 match Recording::spawn(
                     self.lang,
                     self.source.id.clone(),
-                    self.live && !self.wayland,
+                    self.live && !self.wayland && !self.hold_mode(),
                 ) {
                     Ok(r) => {
                         self.recording = Some(r);
@@ -608,8 +652,15 @@ impl App {
                 }
                 self.save();
             }
-            Vpn | Telegram if !menu::open_link(a) => {
-                self.message("Не удалось открыть браузер", false)
+            #[cfg(windows)]
+            Hold(on) if !self.mode.active() => {
+                self.hold = on;
+                self.save();
+            }
+            #[cfg(windows)]
+            Duck(on) if !self.mode.active() => {
+                self.duck = on;
+                self.save();
             }
             _ => {}
         }
@@ -742,6 +793,7 @@ impl App {
         }
         if !self.pending {
             if self.live
+                && !self.hold_mode()
                 && !self.wayland
                 && self.mode == Mode::Live
                 && !self.changed_focus
@@ -753,6 +805,7 @@ impl App {
         }
         if self.wayland {
             let outcome = os.copy(&self.last_text);
+            self.history.push(&self.last_text);
             self.stop(os);
             match outcome {
                 Ok(()) => self.copied(),
@@ -763,6 +816,9 @@ impl App {
         let Some(outcome) = self.write_latest(os) else {
             return;
         };
+        // Only a completed dictation belongs in the archive. Cancelled or
+        // interrupted drafts and transient recognition events stay out.
+        self.history.push(&self.last_text);
         self.stop(os);
         match outcome {
             Err(e) if self.copy_prompt => self.message(e, true),
@@ -845,6 +901,30 @@ mod tests {
         app.last_text = "Привет".into();
         (app, os)
     }
+    #[test]
+    fn archive_only_records_completed_dictations_once() {
+        let (mut a, mut os) = pending();
+        a.history.enabled = true;
+        os.keys = true;
+        a.tick(&mut os);
+        assert!(a.history.items.is_empty());
+        a.act(Action::Cancel, &mut os);
+        assert!(a.history.items.is_empty());
+        let (mut a, mut os) = pending();
+        a.history.enabled = true;
+        a.tick(&mut os);
+        a.tick(&mut os);
+        assert_eq!(a.history.items, ["Привет"]);
+        a.act(Action::History, &mut os);
+        use preferences::archive::Command::*;
+        a.act(Action::Archive(Copy(0)), &mut os);
+        assert_eq!(os.copied.as_deref(), Some("Привет"));
+        a.act(Action::Archive(Remove(0)), &mut os);
+        assert_eq!(a.history.items.len(), 1);
+        a.act(Action::Archive(Confirm), &mut os);
+        assert!(a.history.items.is_empty() && a.last_text.is_empty());
+    }
+
     #[test]
     fn focus_switch_blocks_insertion() {
         let (mut a, mut os) = pending();
@@ -1172,7 +1252,11 @@ mod tests {
         a.mode(Mode::Live);
         a.act(Action::Language(0), &mut os);
         assert_eq!(a.lang, 1);
-        assert!(!super::menu::open_link(Action::Cancel));
+        assert!(
+            a.menu()
+                .iter()
+                .all(|m| !matches!(m, Menu::Item(_, Action::History, _)))
+        );
     }
     #[test]
     fn position_settings() {

@@ -113,9 +113,16 @@ impl Press {
         if self.held != 0 {
             return None;
         }
-        let press = std::mem::take(self);
-        let bits = press.seen;
-        if press.cancelled || bits.count_ones() != 2 || bits & (RALT | LWIN | RWIN) != 0 {
+        std::mem::take(self).candidate()
+    }
+
+    pub(super) fn down(&self) -> Option<Chord> {
+        (self.held == self.seen).then(|| self.candidate()).flatten()
+    }
+
+    fn candidate(&self) -> Option<Chord> {
+        let bits = self.seen;
+        if self.cancelled || bits.count_ones() != 2 || bits & (RALT | LWIN | RWIN) != 0 {
             return None;
         }
         let ctrl = bits & (LCTRL | RCTRL) != 0;

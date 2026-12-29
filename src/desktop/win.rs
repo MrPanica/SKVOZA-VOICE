@@ -13,7 +13,9 @@ use windows_sys::{
     },
     core::w,
 };
+mod duck;
 mod field;
+mod hold;
 mod pairs;
 mod settings;
 #[cfg(test)]
@@ -449,6 +451,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
 }
 pub fn run() -> Result<(), String> {
+    if duck::worker() {
+        return Ok(());
+    }
+    run_app(|_, _| {})
+}
+
+fn run_app(configure: impl FnOnce(&mut App, &mut Win)) -> Result<(), String> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let mutex = CreateMutexW(
@@ -513,14 +522,23 @@ pub fn run() -> Result<(), String> {
             icon,
         };
         let mut a = App::new(&mut os);
+        configure(&mut a, &mut os);
         let taskbar = RegisterWindowMessageW(w!("TaskbarCreated"));
         os.tray(NIM_ADD);
         let mut msg = MSG::default();
         let mut timer = 0;
         let mut poll_drag = false;
         let mut pair = pairs::Press::default();
+        let mut held = hold::Gesture::default();
+        let mut duck = duck::Duck::default();
         loop {
+            if !duck.sync(a.duck && matches!(a.mode, Mode::Opening | Mode::Live)) {
+                a.status = "Не удалось приглушить звук".into();
+            }
             a.tick(&mut os);
+            if !matches!(a.mode, Mode::Opening | Mode::Live) {
+                duck.sync(false);
+            }
             if a.drag.is_none() && GetCapture() == hwnd {
                 ReleaseCapture();
             }
@@ -532,7 +550,7 @@ pub fn run() -> Result<(), String> {
                 os.draw(&a)?;
                 a.dirty = false;
             }
-            let interval = if a.mode.active() {
+            let interval = if a.mode.active() || held.pending() {
                 16
             } else if a.fetching.is_some() || a.expires.is_some() {
                 80
@@ -563,9 +581,17 @@ pub fn run() -> Result<(), String> {
                     // Always give Windows its foreground input cleanup pass.
                     if let Some((_, key)) = os.reg.filter(|(_, k)| k.modifier_pair())
                         && !a.prefs.capturing()
-                        && pair.raw(msg.lParam) == Some(key)
                     {
-                        command = Some(Action::Toggle);
+                        let released = pair.raw(msg.lParam);
+                        if a.hold {
+                            held.observe_pair(
+                                pair.down() == Some(key),
+                                a.mode,
+                                std::time::Instant::now(),
+                            );
+                        } else if released == Some(key) {
+                            command = Some(Action::Toggle);
+                        }
                     }
                     DefWindowProcW(hwnd, WM_INPUT, msg.wParam, msg.lParam);
                 }
@@ -581,6 +607,8 @@ pub fn run() -> Result<(), String> {
                     {
                         if a.prefs.capturing() {
                             Some(Action::Key(a.key))
+                        } else if a.hold {
+                            held.start(a.mode)
                         } else {
                             Some(Action::Toggle)
                         }
@@ -672,6 +700,14 @@ pub fn run() -> Result<(), String> {
                     DispatchMessageW(&msg);
                 }
             }
+            if command.is_none() && a.hold && held.tracking() {
+                // RegisterHotKey(Esc) alone does not fire while Ctrl/Alt is down.
+                if GetAsyncKeyState(VK_ESCAPE as i32) < 0 && a.mode.active() {
+                    command = Some(Action::Cancel);
+                } else {
+                    command = held.poll(a.mode, hold::down(a.key), std::time::Instant::now());
+                }
+            }
             if let Some(act) = command {
                 if act == Action::Toggle && a.prefs.open {
                     a.prefs.close();
@@ -683,8 +719,14 @@ pub fn run() -> Result<(), String> {
                     os.tray(NIM_MODIFY);
                 }
             }
-            if a.prefs.capturing() {
+            if a.prefs.capturing()
+                || matches!(
+                    command,
+                    Some(Action::Key(_) | Action::Hold(_) | Action::Cancel | Action::Quit)
+                )
+            {
                 pair = pairs::Press::default();
+                held = hold::Gesture::default();
             }
         }
         if os.reg.is_some_and(|(_, k)| k.modifier_pair()) {
