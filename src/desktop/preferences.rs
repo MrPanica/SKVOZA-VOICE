@@ -29,6 +29,9 @@ const PALETTE: [u32; 7] = [
 ];
 const INPUT: Area = [28., 114., 420., 42.];
 const HOTKEY: Area = [194., 260., 254., 42.];
+const HOLD_ROW: f32 = if cfg!(windows) { 56. } else { 0. };
+#[cfg(windows)]
+const HOLD_KEY: Area = [194., 260. + HOLD_ROW, 254., 42.];
 const VISIBLE: usize = 5;
 // Without a floating strip (e.g. native Wayland) there is no prompt to configure.
 fn base_height(a: &App) -> u32 {
@@ -82,7 +85,7 @@ impl App {
 enum Edit {
     #[default]
     Idle,
-    Capture,
+    Capture(Action),
     Hex(String),
     Mics(usize),
     Limit(String),
@@ -100,11 +103,11 @@ pub struct Panel {
 }
 impl Panel {
     pub fn capturing(&self) -> bool {
-        self.edit == Edit::Capture
+        matches!(self.edit, Edit::Capture(_))
     }
     #[cfg(target_os = "macos")]
     pub fn editing(&self) -> bool {
-        matches!(self.edit, Edit::Capture | Edit::Hex(_) | Edit::Limit(_))
+        matches!(self.edit, Edit::Capture(_) | Edit::Hex(_) | Edit::Limit(_))
     }
     pub fn stop_capture(&mut self) {
         self.edit = Edit::Idle;
@@ -208,17 +211,19 @@ fn controls(a: &App) -> Vec<(Action, Area)> {
     if !a.wayland || a.portal_label.is_some() {
         list.push((Capture, HOTKEY));
     }
-    if !a.wayland && !a.hold_mode() {
-        list.push((Live(!a.live), [26., 323., 424., 57.]));
+    #[cfg(windows)]
+    list.push((CaptureHold, HOLD_KEY));
+    if !a.wayland {
+        list.push((Live(!a.live), [26., 323. + HOLD_ROW, 424., 57.]));
     }
     if a.has_strip {
-        list.push((CopyPrompt(!a.copy_prompt), [26., 381., 424., 56.]));
+        list.push((
+            CopyPrompt(!a.copy_prompt),
+            [26., 381. + HOLD_ROW, 424., 56.],
+        ));
     }
     #[cfg(windows)]
-    list.extend([
-        (Hold(!a.hold), [26., 437., 424., 56.]),
-        (Duck(!a.duck), [26., 493., 424., 56.]),
-    ]);
+    list.push((Duck(!a.duck), [26., 493., 424., 56.]));
     let y = palette_y(a);
     list.push((Login(!a.login), [26., y - 117., 424., 46.]));
     for (i, &color) in PALETTE.iter().enumerate() {
@@ -247,10 +252,7 @@ pub fn draggable(x: f32, y: f32) -> bool {
 }
 fn same(a: Action, b: Action) -> bool {
     #[cfg(windows)]
-    if matches!(
-        (a, b),
-        (Action::Hold(_), Action::Hold(_)) | (Action::Duck(_), Action::Duck(_))
-    ) {
+    if matches!((a, b), (Action::Duck(_), Action::Duck(_))) {
         return true;
     }
     a == b
@@ -274,14 +276,9 @@ fn activate(a: &mut App, act: Action) -> Option<Action> {
             a.status.clear();
             a.configure_portal = true;
         }
-        Capture => {
-            a.prefs.edit = if a.prefs.capturing() {
-                Edit::Idle
-            } else {
-                Edit::Capture
-            };
-            a.status.clear();
-        }
+        Capture => capture(a, act),
+        #[cfg(windows)]
+        CaptureHold => capture(a, act),
         CustomColor => {
             a.prefs.edit = if matches!(a.prefs.edit, Edit::Hex(_)) {
                 Edit::Idle
@@ -313,6 +310,14 @@ fn activate(a: &mut App, act: Action) -> Option<Action> {
     None
 }
 
+fn capture(a: &mut App, act: Action) {
+    a.prefs.edit = if a.prefs.edit == Edit::Capture(act) {
+        Edit::Idle
+    } else {
+        Edit::Capture(act)
+    };
+    a.status.clear();
+}
 fn raw_key(a: &mut App, key: Chord) -> Option<Action> {
     use Input::*;
     a.dirty = true;
@@ -325,7 +330,22 @@ fn raw_key(a: &mut App, key: Chord) -> Option<Action> {
     {
         return archive::type_limit(a, key);
     }
+    #[cfg(windows)]
+    if a.prefs.edit == Edit::Capture(Action::CaptureHold) {
+        if key.key == 8 && key.mods == 0 {
+            return Some(Action::HoldKey(None));
+        }
+        if !key.hold_valid() {
+            a.status = "Нажмите левый Alt, Ctrl, Shift, F-клавишу или сочетание".into();
+            return None;
+        }
+        return Some(Action::HoldKey(Some(key)));
+    }
     if a.prefs.capturing() {
+        #[cfg(windows)]
+        if key.single_modifier() {
+            return None;
+        }
         if key.key == 8 && key.mods == 0 {
             return Some(Action::Key(super::shortcut::DEFAULT));
         }
@@ -866,6 +886,37 @@ impl Art {
             }
         }
     }
+    fn shortcut_field(&mut self, a: &App, act: Action, area: Area, label: &str, color: u32) {
+        let capturing = a.prefs.edit == Edit::Capture(act);
+        self.field(a, act, area, capturing);
+        if capturing {
+            let prompt = if cfg!(windows) {
+                "Нажмите и отпустите"
+            } else {
+                "Нажмите клавиши…"
+            };
+            self.center(prompt, area, 14., 3, a.tint());
+            return;
+        }
+        let y = area[1] + area[3] / 2.;
+        let size = (14. * 205. / self.text_width(label, 14., 3)).clamp(10.5, 14.);
+        let value = self.fit(label, size, 3, 206.);
+        self.text(&value, 207., y, size, 3, color);
+        self.cv.line(
+            &[
+                (420., y + 3.),
+                (429., y - 6.),
+                (432., y - 3.),
+                (423., y + 6.),
+                (419., y + 7.),
+                (420., y + 3.),
+            ],
+            1.45,
+            SECONDARY,
+        );
+        self.cv
+            .line(&[(427., y - 4.), (430., y - 1.)], 1.35, SECONDARY);
+    }
     fn body(&mut self, a: &App) {
         let tint = a.tint();
         self.mic_selector(a);
@@ -879,15 +930,15 @@ impl Art {
             self.text("Назначьте команду", 28., 294., 13., 0, SECONDARY);
             self.text("skvoza-voice --toggle", 246., 283., 14., 3, tint);
         } else {
-            self.text("Горячие клавиши", 28., 271., 15., 1, INK);
-            let capturing = a.prefs.capturing();
+            let heading = if cfg!(windows) {
+                "По нажатию"
+            } else {
+                "Горячие клавиши"
+            };
+            self.text(heading, 28., 271., 15., 1, INK);
             self.text(
-                if capturing {
+                if a.prefs.edit == Edit::Capture(Action::Capture) {
                     "Esc для отмены"
-                } else if a.hold_mode() {
-                    "Зажмите для записи"
-                } else if cfg!(windows) && matches!(a.key.key, 16 | 164) {
-                    "Отпустите обе клавиши"
                 } else {
                     "Старт и остановка"
                 },
@@ -897,49 +948,40 @@ impl Art {
                 0,
                 SECONDARY,
             );
-            self.field(a, Action::Capture, HOTKEY, capturing);
-            if capturing {
-                if cfg!(windows) {
-                    self.center("Нажмите и отпустите", HOTKEY, 14., 3, tint);
-                } else {
-                    self.center("Нажмите клавиши…", HOTKEY, 14., 3, tint);
-                }
+            let label = match &a.portal_label {
+                Some(t) if t.is_empty() => "Назначить…".into(),
+                Some(t) => t.clone(),
+                None => a.key.label(),
+            };
+            let ink = if a.bound || a.portal_label.is_some() {
+                tint
             } else {
-                let label = match &a.portal_label {
-                    Some(t) if t.is_empty() => "Назначить…".into(),
-                    Some(t) => t.clone(),
-                    None => a.key.label(),
-                };
-                let size = (14. * 205. / self.text_width(&label, 14., 3)).clamp(10.5, 14.);
-                let value = self.fit(&label, size, 3, 206.);
-                self.text(
-                    &value,
-                    207.,
-                    281.,
-                    size,
-                    3,
-                    if a.bound || a.portal_label.is_some() {
-                        tint
-                    } else {
-                        WARNING
-                    },
-                );
-                self.cv.line(
-                    &[
-                        (420., 284.),
-                        (429., 275.),
-                        (432., 278.),
-                        (423., 287.),
-                        (419., 288.),
-                        (420., 284.),
-                    ],
-                    1.45,
-                    SECONDARY,
-                );
-                self.cv.line(&[(427., 277.), (430., 280.)], 1.35, SECONDARY);
-            }
+                WARNING
+            };
+            self.shortcut_field(a, Action::Capture, HOTKEY, &label, ink);
         }
-        self.cv.rect([28., 319., 420., 1.], 0., EDGE);
+        #[cfg(windows)]
+        {
+            self.text("При удержании", 28., 327., 15., 1, INK);
+            self.text(
+                if a.prefs.edit == Edit::Capture(Action::CaptureHold) {
+                    "Backspace — сброс"
+                } else {
+                    "Отпустите для ввода"
+                },
+                28.,
+                349.,
+                13.,
+                0,
+                SECONDARY,
+            );
+            let (label, ink) = match a.hold_key {
+                Some(key) => (key.label(), if a.hold_bound { tint } else { WARNING }),
+                None => ("Не назначено".into(), SECONDARY),
+            };
+            self.shortcut_field(a, Action::CaptureHold, HOLD_KEY, &label, ink);
+        }
+        self.cv.rect([28., 319. + HOLD_ROW, 420., 1.], 0., EDGE);
         if a.wayland {
             self.text("Вставка из буфера обмена", 28., 344., 15., 1, INK);
             self.text(
@@ -951,37 +993,25 @@ impl Art {
                 SECONDARY,
             );
         } else {
+            self.text("Вводить по ходу речи", 28., 344. + HOLD_ROW, 15., 1, INK);
             self.text(
-                "Вводить по ходу речи",
-                28.,
-                344.,
-                15.,
-                1,
-                if a.hold_mode() { SECONDARY } else { INK },
-            );
-            self.text(
-                if a.hold_mode() {
-                    "При удержании текст появится после отпускания."
+                if cfg!(windows) && a.live {
+                    "Только в режиме «По нажатию»."
                 } else if a.live {
                     "Слова появляются прямо в поле ввода."
                 } else {
                     "Вся фраза вводится после остановки."
                 },
                 28.,
-                366.,
+                366. + HOLD_ROW,
                 13.,
                 0,
                 SECONDARY,
             );
-            if a.hold_mode() {
-                self.cv.rect([402., 341., 46., 26.], 13., EDGE);
-                self.cv.rect([405., 344., 20., 20.], 10., SECONDARY);
-            } else {
-                self.switch(a, Action::Live(!a.live), a.live, 354.);
-            }
+            self.switch(a, Action::Live(!a.live), a.live, 354. + HOLD_ROW);
         }
         if a.has_strip {
-            self.text("Предлагать копирование", 28., 400., 15., 1, INK);
+            self.text("Предлагать копирование", 28., 400. + HOLD_ROW, 15., 1, INK);
             self.text(
                 if a.wayland {
                     "Если не удалось скопировать диктовку."
@@ -989,29 +1019,20 @@ impl Art {
                     "Если текст не удалось ввести в поле."
                 },
                 28.,
-                422.,
+                422. + HOLD_ROW,
                 13.,
                 0,
                 SECONDARY,
             );
-            self.switch(a, Action::CopyPrompt(!a.copy_prompt), a.copy_prompt, 410.);
+            self.switch(
+                a,
+                Action::CopyPrompt(!a.copy_prompt),
+                a.copy_prompt,
+                410. + HOLD_ROW,
+            );
         }
         #[cfg(windows)]
         {
-            self.text("Запись при удержании", 28., 456., 15., 1, INK);
-            self.text(
-                if a.hold {
-                    "Отпустите клавиши, чтобы завершить запись."
-                } else {
-                    "Повторное нажатие завершает запись."
-                },
-                28.,
-                478.,
-                13.,
-                0,
-                SECONDARY,
-            );
-            self.switch(a, Action::Hold(!a.hold), a.hold, 466.);
             self.text("Приглушать другие звуки", 28., 512., 15., 1, INK);
             self.text(
                 "На время записи до 20% от текущей громкости.",
@@ -1231,6 +1252,11 @@ mod tests {
         assert_eq!(act, Action::Key(k));
         a.act(act, &mut os);
         assert_eq!(input(&mut a, Input::Next, 0., 0.), None);
+        #[cfg(windows)]
+        {
+            assert_eq!(a.prefs.focus, Some(Action::CaptureHold));
+            assert_eq!(input(&mut a, Input::Next, 0., 0.), None);
+        }
         assert_eq!(
             input(&mut a, Input::Activate, 0., 0.),
             Some(Action::Live(false))
@@ -1270,7 +1296,7 @@ mod tests {
             input(a, Input::Down, x, y);
             input(a, Input::Up, x, y)
         };
-        let act = click(&mut a, 420., 410.).unwrap();
+        let act = click(&mut a, 420., 410. + HOLD_ROW).unwrap();
         assert_eq!(act, Action::CopyPrompt(true));
         a.act(act, &mut os);
         assert!(a.copy_prompt && !a.login);
@@ -1390,24 +1416,80 @@ mod tests {
     }
     #[cfg(windows)]
     #[test]
+    fn shortcuts_remain_distinct_on_edit_and_reload() {
+        use super::super::{custom_hold_key, custom_key};
+        let mut os = Mock::default();
+        let mut a = App::new(&mut os);
+        let primary = a.key;
+        let hold = Chord { mods: 0, key: 119 };
+        a.act(Action::HoldKey(Some(hold)), &mut os);
+        a.act(Action::Key(hold), &mut os);
+        assert!(!a.status.is_empty());
+        assert_eq!(a.key, primary);
+        assert_eq!(custom_key(&a.config()), Some(primary));
+        assert_eq!(custom_hold_key(&a.config(), primary), Some(hold));
+        assert_eq!(custom_hold_key(&a.config(), hold), None);
+        a.act(Action::HoldKey(Some(Chord { mods: 0, key: 165 })), &mut os);
+        assert!(!a.status.is_empty());
+        assert_eq!(a.hold_key, Some(hold));
+        a.act(Action::Settings, &mut os);
+        activate(&mut a, Action::Capture);
+        let alt = Chord { mods: 0, key: 164 };
+        assert_eq!(input(&mut a, Input::Keys(alt), 0., 0.), None);
+        assert!(a.prefs.capturing());
+        activate(&mut a, Action::CaptureHold);
+        assert_eq!(
+            input(&mut a, Input::Keys(alt), 0., 0.),
+            Some(Action::HoldKey(Some(alt)))
+        );
+    }
+    #[cfg(windows)]
+    #[test]
     fn windows_recording_options_are_opt_in() {
         let mut os = Mock::default();
         let mut a = App::new(&mut os);
-        assert!(!a.hold && !a.duck);
+        let toggle = Chord { mods: 2, key: 164 };
+        let alt = Chord { mods: 0, key: 164 };
+        assert_eq!(a.hold_key, None);
+        assert!(a.live_input() && !a.duck);
+        assert_eq!(
+            super::super::custom_hold_key("0 1 1\nhold 1\n", toggle),
+            None
+        );
         a.act(Action::Settings, &mut os);
-        for y in [466., 522.] {
-            input(&mut a, Input::Down, 415., y);
-            let action = input(&mut a, Input::Up, 415., y).unwrap();
-            a.act(action, &mut os);
-        }
-        assert!(a.hold && a.duck);
-        assert!(a.config().contains("hold 1\nduck 1\n"));
-        a.key = Chord { mods: 2, key: 164 };
+        a.act(Action::Key(toggle), &mut os);
+        input(&mut a, Input::Down, 415., 337.);
+        input(&mut a, Input::Up, 415., 337.);
+        assert!(a.prefs.capturing());
+        let action = input(&mut a, Input::Keys(alt), 0., 0.).unwrap();
+        assert_eq!(action, Action::HoldKey(Some(alt)));
+        a.act(action, &mut os);
+        input(&mut a, Input::Down, 415., 522.);
+        let action = input(&mut a, Input::Up, 415., 522.).unwrap();
+        a.act(action, &mut os);
+        assert!(a.duck && a.live_input());
+        assert_eq!(
+            super::super::custom_hold_key(&a.config(), toggle),
+            Some(alt)
+        );
+        assert!(a.config().contains("hold_chord 0 164\nduck 1\n"));
         if let Some(dir) = std::env::var_os("GOVORI_PREVIEW") {
             render(&a, 1.)
                 .save_png(std::path::PathBuf::from(dir).join("hold.png"))
                 .unwrap();
         }
+        a.act(Action::HoldKey(Some(toggle)), &mut os);
+        assert_eq!(a.hold_key, Some(alt));
+        assert!(!a.status.is_empty());
+        activate(&mut a, Action::CaptureHold);
+        input(&mut a, Input::Escape, 0., 0.);
+        assert_eq!(a.hold_key, Some(alt));
+        activate(&mut a, Action::CaptureHold);
+        let clear = input(&mut a, Input::Keys(Chord { mods: 0, key: 8 }), 0., 0.).unwrap();
+        a.act(clear, &mut os);
+        assert_eq!(a.hold_key, None);
+        assert_eq!(a.key, toggle);
+        assert!(!a.config().contains("hold"));
     }
     #[test]
     fn settings_pixels() {
@@ -1451,7 +1533,7 @@ mod tests {
         );
         a.prefs.edit = Edit::Mics(5);
         render(&a, 1.).save_png(path.join("mic-more.png")).unwrap();
-        a.prefs.edit = Edit::Capture;
+        a.prefs.edit = Edit::Capture(Action::Capture);
         render(&a, 1.).save_png(path.join("key-input.png")).unwrap();
         a.prefs.edit = Edit::Hex("42AF".into());
         render(&a, 1.).save_png(path.join("hex-input.png")).unwrap();

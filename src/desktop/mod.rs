@@ -48,7 +48,11 @@ enum Action {
     CopyPrompt(bool),
     Copy,
     #[cfg(windows)]
-    Hold(bool),
+    CaptureHold,
+    #[cfg(windows)]
+    HoldKey(Option<Chord>),
+    #[cfg(windows)]
+    BeginHold,
     #[cfg(windows)]
     Duck(bool),
     History,
@@ -97,6 +101,8 @@ impl From<&'static str> for WriteError {
 
 trait System {
     fn bind(&mut self, index: Chord) -> bool;
+    #[cfg(windows)]
+    fn bind_hold(&mut self, key: Option<Chord>) -> bool;
     fn escape(&mut self, on: bool);
     fn focus(&self) -> Focus;
     fn modifiers(&self) -> bool;
@@ -156,13 +162,19 @@ fn option<'a>(data: &'a str, name: &str) -> Option<&'a str> {
 fn read_copy_prompt(data: &str) -> bool {
     option(data, "copy_prompt ") == Some("1")
 }
-fn custom_key(data: &str) -> Option<Chord> {
-    let mut fields = option(data, "chord ")?.split_ascii_whitespace();
-    let chord = Chord {
+fn read_chord(data: &str, name: &str) -> Option<Chord> {
+    let mut fields = option(data, name)?.split_ascii_whitespace();
+    Some(Chord {
         mods: fields.next()?.parse().ok()?,
         key: fields.next()?.parse().ok()?,
-    };
-    chord.valid().then_some(chord)
+    })
+}
+fn custom_key(data: &str) -> Option<Chord> {
+    read_chord(data, "chord ").filter(|key| key.valid())
+}
+#[cfg(windows)]
+fn custom_hold_key(data: &str, toggle: Chord) -> Option<Chord> {
+    read_chord(data, "hold_chord ").filter(|key| key.hold_valid() && *key != toggle)
 }
 fn read_source(data: &str) -> audio::Source {
     audio::Source {
@@ -221,7 +233,10 @@ struct App {
     live: bool,
     copy_prompt: bool,
     #[cfg(windows)]
-    hold: bool,
+    hold_key: Option<Chord>,
+    #[cfg(windows)]
+    hold_bound: bool,
+    holding: bool,
     #[cfg(windows)]
     duck: bool,
     history: history::History,
@@ -251,15 +266,8 @@ struct App {
     hover: Option<Action>,
 }
 impl App {
-    fn hold_mode(&self) -> bool {
-        #[cfg(windows)]
-        {
-            self.hold
-        }
-        #[cfg(not(windows))]
-        {
-            false
-        }
+    fn live_input(&self) -> bool {
+        self.live && !self.wayland && !self.holding
     }
     fn new(os: &mut impl System) -> Self {
         let (data, first) = prefs_path()
@@ -270,6 +278,10 @@ impl App {
         let wayland = os.wayland();
         let key = custom_key(&data).unwrap_or_else(|| preset(legacy));
         let bound = !wayland && os.bind(key);
+        #[cfg(windows)]
+        let hold_key = custom_hold_key(&data, key);
+        #[cfg(windows)]
+        let hold_bound = hold_key.is_none() || os.bind_hold(hold_key);
         let t = Instant::now();
         let _ = std::thread::Builder::new()
             .stack_size(12 * 1024 * 1024)
@@ -293,7 +305,10 @@ impl App {
             live,
             copy_prompt: read_copy_prompt(&data),
             #[cfg(windows)]
-            hold: option(&data, "hold ") == Some("1"),
+            hold_key,
+            #[cfg(windows)]
+            hold_bound,
+            holding: false,
             #[cfg(windows)]
             duck: option(&data, "duck ") == Some("1"),
             history: history::History::load(
@@ -325,6 +340,11 @@ impl App {
             quit: false,
             hover: None,
         };
+        #[cfg(windows)]
+        if !hold_bound {
+            app.status = "Клавиша для удержания занята. Выберите другую".into();
+            app.show_preferences();
+        }
         if first || (!wayland && !bound) {
             app.show_preferences();
             if first {
@@ -383,10 +403,12 @@ impl App {
             "copy_prompt 0\n"
         });
         #[cfg(windows)]
-        data.push_str(&format!(
-            "hold {}\nduck {}\n",
-            self.hold as u8, self.duck as u8
-        ));
+        {
+            if let Some(key) = self.hold_key {
+                data.push_str(&format!("hold_chord {} {}\n", key.mods, key.key));
+            }
+            data.push_str(&format!("duck {}\n", self.duck as u8));
+        }
         data.push_str(&format!(
             "history {}\nhistory_limit {}\n",
             self.history.enabled as u8, self.history.limit
@@ -485,6 +507,7 @@ impl App {
     }
     fn stop(&mut self, os: &mut impl System) {
         self.recording = None;
+        self.holding = false;
         self.pending = false;
         self.draft.clear();
         self.confirmed.clear();
@@ -546,6 +569,11 @@ impl App {
                 self.mode(Mode::Hidden);
                 self.quit = a == Quit;
             }
+            #[cfg(windows)]
+            BeginHold if !self.mode.active() => {
+                self.holding = true;
+                self.act(Toggle, os);
+            }
             Toggle if self.mode == Mode::Busy => {}
             Toggle if self.recording.is_some() => {
                 self.recording.as_ref().unwrap().finish();
@@ -565,11 +593,7 @@ impl App {
                         return;
                     }
                 }
-                match Recording::spawn(
-                    self.lang,
-                    self.source.id.clone(),
-                    self.live && !self.wayland && !self.hold_mode(),
-                ) {
+                match Recording::spawn(self.lang, self.source.id.clone(), self.live_input()) {
                     Ok(r) => {
                         self.recording = Some(r);
                         self.mode(Mode::Opening);
@@ -630,6 +654,11 @@ impl App {
                     self.status = "Добавьте Ctrl, Shift или Alt либо выберите F-клавишу".into();
                     return;
                 }
+                #[cfg(windows)]
+                if self.hold_key == Some(k) {
+                    self.status = "Это сочетание уже назначено для удержания".into();
+                    return;
+                }
                 if self.bound && self.key == k {
                     return;
                 }
@@ -653,9 +682,18 @@ impl App {
                 self.save();
             }
             #[cfg(windows)]
-            Hold(on) if !self.mode.active() => {
-                self.hold = on;
-                self.save();
+            HoldKey(key) if !self.mode.active() => {
+                self.prefs.stop_capture();
+                self.status.clear();
+                if key == Some(self.key) {
+                    self.status = "Это сочетание уже назначено для старта и остановки".into();
+                } else if os.bind_hold(key) {
+                    self.hold_key = key;
+                    self.hold_bound = true;
+                    self.save();
+                } else {
+                    self.status = "Сочетание занято или недоступно. Выберите другое".into();
+                }
             }
             #[cfg(windows)]
             Duck(on) if !self.mode.active() => {
@@ -792,9 +830,7 @@ impl App {
             self.dirty = true;
         }
         if !self.pending {
-            if self.live
-                && !self.hold_mode()
-                && !self.wayland
+            if self.live_input()
                 && self.mode == Mode::Live
                 && !self.changed_focus
                 && let Some(Err(_)) = self.write_latest(os)
@@ -864,6 +900,10 @@ mod tests {
     impl System for Mock {
         fn bind(&mut self, _: Chord) -> bool {
             true
+        }
+        #[cfg(windows)]
+        fn bind_hold(&mut self, key: Option<Chord>) -> bool {
+            key.is_none_or(Chord::hold_valid)
         }
         fn escape(&mut self, _: bool) {}
         fn focus(&self) -> Focus {

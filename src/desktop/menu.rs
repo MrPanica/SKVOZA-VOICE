@@ -46,7 +46,7 @@ impl App {
                     .unwrap_or("Wayland · skvoza-voice --toggle")
                     .to_string(),
             ));
-        } else if !self.hold_mode() {
+        } else {
             rows.push(Item(
                 "Вводить по ходу речи".into(),
                 Live(!self.live),

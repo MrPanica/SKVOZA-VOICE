@@ -6,7 +6,7 @@
 
 Disabling live typing skips interim recognition and processes complete phrases. Wording and punctuation can differ between modes.
 
-**Ctrl + Left Alt on Windows.** Click the shortcut in Settings, hold Ctrl and left Alt in either order, then release both keys. The field will show `Ctrl + Left Alt`. Ctrl + Shift and Shift + Left Alt also work. In toggle mode, dictation switches once on release. Adding another key, as in Ctrl + Alt + K, cancels the gesture. Right Alt (AltGr) is excluded from these pairs. System shortcuts, including keyboard layout switching, remain active.
+**Ctrl + Left Alt on Windows.** Click **По нажатию** in Settings, hold Ctrl and left Alt in either order, then release both keys. The field will show `Ctrl + Left Alt`. Ctrl + Shift and Shift + Left Alt also work. In toggle mode, dictation switches once on release. Adding another key, as in Ctrl + Alt + K, cancels the gesture. Right Alt (AltGr) is excluded from these pairs. System shortcuts, including keyboard layout switching, remain active.
 
 Press **Ctrl + Shift + Space**, speak, then press the shortcut again. SKVOZA VOICE types into the active text field on Windows, Linux and macOS. The bundled [TinyASR](https://github.com/dkaraush/tinyasr) model recognizes Russian, English and Ukrainian on your CPU. Dictation works offline.
 
@@ -43,7 +43,7 @@ Click the tray icon or the menu bar icon to reopen settings. Changes apply immed
 | --- | --- |
 | Микрофон | Follow the system input or pick a specific device. If a selected device is disconnected, reconnect it or switch back to the system input. |
 | Язык речи | Choose Russian, English or Ukrainian. |
-| Горячие клавиши | Click the shortcut and press a new combination. Esc cancels and Backspace restores the default. If registration fails, the old shortcut stays active. On Wayland, use the desktop shortcut dialog. |
+| По нажатию (Windows) / Горячие клавиши | Click the shortcut and press a new combination. Esc cancels and Backspace restores the default. If registration fails, the old shortcut stays active. On Wayland, use the desktop shortcut dialog. |
 | Вводить по ходу речи | Enter text as you speak or wait until recording stops. |
 | Предлагать копирование | Show a copy prompt when automatic typing fails. Off by default, including after an update. Available on systems with a floating indicator. Click **Скопировать диктовку** to copy or × to dismiss. The prompt closes after copying or after 15 seconds. |
 | Запускать при входе в систему | Start at login for your user account. Off by default. Turn it off before moving the app and back on from the new location. |
@@ -51,7 +51,8 @@ Click the tray icon or the menu bar icon to reopen settings. Changes apply immed
 
 ## Recording and history
 
-- **Запись при удержании** on Windows records while the shortcut is held. A pair of modifiers needs a 180 ms hold. Wait for the microphone indicator, speak, then release the keys to insert the final text. Esc cancels.
+- **При удержании** sets an independent hold-to-talk shortcut on Windows. It starts unassigned. Click the field, then press and release left Alt, either Ctrl or Shift, a function key, or a combination. Click the field and press Backspace to clear it. Esc cancels the edit.
+- Hold the shortcut and speak when the indicator appears. Single modifiers and modifier pairs wait 180 ms so left Alt can coexist with Ctrl + left Alt for toggling. Release any key in the shortcut to insert the final text. Esc cancels recording. Live typing applies only to regular dictation.
 - **Приглушать другие звуки** on Windows lowers active playback sessions to 20% of their previous volume. Stopping or cancelling restores the previous levels unless you changed them manually.
 - **История диктовок** in Settings or the tray opens local history. Enable saving and set the limit from 1 to 1000 (default 30). Click a transcript to expand it. Hover over the copy and trash icons to see their labels. Turning saving off keeps existing entries available. Select **Очистить историю** to remove them all.
 

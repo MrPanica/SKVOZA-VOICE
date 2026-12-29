@@ -27,6 +27,19 @@ impl Chord {
         matches!((self.mods, self.key), (CTRL | SHIFT, 164) | (CTRL, 16))
     }
 
+    #[cfg(windows)]
+    pub fn single_modifier(self) -> bool {
+        // Left/right Shift, left/right Ctrl, left Alt. Leave AltGr and Win alone.
+        self.mods == 0 && matches!(self.key, 160..=164)
+    }
+    #[cfg(windows)]
+    pub fn uses_raw_input(self) -> bool {
+        self.modifier_pair() || self.single_modifier()
+    }
+    #[cfg(windows)]
+    pub fn hold_valid(self) -> bool {
+        self.valid() || self.single_modifier()
+    }
     pub fn valid(self) -> bool {
         #[cfg(windows)]
         if self.modifier_pair() {
@@ -66,6 +79,14 @@ impl Chord {
             }
         }
         let name = match self.key {
+            #[cfg(windows)]
+            160 => "Left Shift".into(),
+            #[cfg(windows)]
+            161 => "Right Shift".into(),
+            #[cfg(windows)]
+            162 => "Left Ctrl".into(),
+            #[cfg(windows)]
+            163 => "Right Ctrl".into(),
             #[cfg(windows)]
             164 => "Left Alt".into(),
             #[cfg(windows)]

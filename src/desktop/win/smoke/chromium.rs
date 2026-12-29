@@ -137,6 +137,7 @@ fn live_revisions() {
         prefs: settings::Window::new(unsafe { GetModuleHandleW(null()) }, null_mut()).unwrap(),
         hwnd: null_mut(),
         reg: None,
+        hold_reg: None,
         scale: 1.,
         pos: POINT::default(),
         work: RECT::default(),

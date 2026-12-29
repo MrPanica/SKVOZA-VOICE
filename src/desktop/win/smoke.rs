@@ -156,9 +156,6 @@ fn capture_and_trigger_ctrl_left_alt() {
     };
     let mut a = App::new(&mut Mock::default());
     a.act(Action::Settings, &mut Mock::default());
-    preferences::input(&mut a, Input::Down, 230., 282.);
-    preferences::input(&mut a, Input::Up, 230., 282.);
-    assert!(a.prefs.capturing());
     unsafe {
         let prior = GetForegroundWindow();
         let module = GetModuleHandleW(null());
@@ -183,21 +180,34 @@ fn capture_and_trigger_ctrl_left_alt() {
         SetFocus(prefs.hwnd);
         assert!(wait_until(1400, || GetForegroundWindow() == prefs.hwnd
             && GetFocus() == prefs.hwnd));
-        chord(prefs.hwnd, &[VK_LCONTROL, VK_LMENU]);
-        let start = Instant::now();
-        let mut action = None;
-        while action.is_none() && start.elapsed() < Duration::from_secs(2) {
-            let mut m = MSG::default();
-            if PeekMessageW(&mut m, prefs.hwnd, 0, 0, PM_REMOVE) != 0 {
-                action = prefs.event(&mut a, &m);
-            } else {
-                std::thread::sleep(Duration::from_millis(5));
+        let alt = Chord {
+            mods: 0,
+            key: VK_LMENU,
+        };
+        for (y, keys, wanted) in [
+            (282., &[VK_LCONTROL, VK_LMENU][..], Action::Key(expected)),
+            (337., &[VK_LMENU][..], Action::HoldKey(Some(alt))),
+        ] {
+            preferences::input(&mut a, Input::Down, 230., y);
+            preferences::input(&mut a, Input::Up, 230., y);
+            assert!(a.prefs.capturing());
+            chord(prefs.hwnd, keys);
+            let start = Instant::now();
+            let mut action = None;
+            while action.is_none() && start.elapsed() < Duration::from_secs(2) {
+                let mut m = MSG::default();
+                if PeekMessageW(&mut m, prefs.hwnd, 0, 0, PM_REMOVE) != 0 {
+                    action = prefs.event(&mut a, &m);
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
+            assert_eq!(action, Some(wanted));
+            a.act(wanted, &mut Mock::default());
+            prefs.sync(&mut a);
         }
-        assert_eq!(action, Some(Action::Key(expected)));
-        a.act(action.unwrap(), &mut Mock::default());
         assert_eq!(a.key, expected);
-        prefs.sync(&mut a);
+        assert_eq!(a.hold_key, Some(alt));
         if let Some(dir) = std::env::var_os("GOVORI_PREVIEW") {
             preferences::render(&a, 1.)
                 .save_png(std::path::PathBuf::from(dir).join("ctrl-left-alt.png"))
@@ -273,8 +283,23 @@ fn hold_to_dictate() {
                     }),
                     os,
                 );
-                a.act(Action::Hold(true), os);
-                assert!(a.hold && a.bound && a.key.key == VK_LMENU);
+                let alt = Chord {
+                    mods: 0,
+                    key: VK_LMENU,
+                };
+                // Switch between RegisterHotKey and raw input without dropping
+                // the shared subscription that still serves Ctrl + Left Alt.
+                let f_key = Chord {
+                    mods: 0,
+                    key: VK_F23,
+                };
+                for choice in [Some(alt), Some(f_key), None, Some(alt)] {
+                    a.act(Action::HoldKey(choice), os);
+                    assert_eq!(os.hold_reg.map(|(_, k)| k), choice);
+                    assert_eq!(a.hold_key, choice);
+                    assert_eq!(os.reg.map(|(_, k)| k), Some(a.key));
+                }
+                assert!(a.bound && a.key.key == VK_LMENU);
             })
         });
         assert!(wait_until(4000, || !FindWindowW(WINDOW, null()).is_null()));
@@ -305,7 +330,7 @@ fn hold_to_dictate() {
         }
         assert!(wait_until(1200, || GetForegroundWindow() == target
             && GetFocus() == target));
-        let hot = [VK_LCONTROL, VK_LMENU];
+        let hot = [VK_LMENU];
         chord(target, &hot);
         assert!(
             !wait_until(350, || IsWindowVisible(panel) != 0),
@@ -326,7 +351,11 @@ fn hold_to_dictate() {
                     },
                 },
             });
-            SendInput(2, batch.as_ptr(), size_of::<INPUT>() as i32)
+            SendInput(
+                batch.len() as u32,
+                batch.as_ptr(),
+                size_of::<INPUT>() as i32,
+            )
         };
         assert_eq!(GetForegroundWindow(), target);
         assert_eq!(GetFocus(), target);
@@ -335,11 +364,25 @@ fn hold_to_dictate() {
         wait_until(620, || false);
         let steady = IsWindowVisible(panel) != 0 && GetWindowTextLengthW(target) == 0;
         let released = keys(true);
-        assert_eq!((pressed, released), (2, 2));
+        assert_eq!((pressed, released), (1, 1));
         assert!(started && steady, "did not stay in hold mode");
         assert!(wait_until(5000, || IsWindowVisible(panel) == 0
-            && GetWindowTextLengthW(target) > 0));
+            && GetWindowTextLengthW(target)
+                == expected.encode_utf16().count() as i32));
         let mut buf = [0; 512];
+        let n = GetWindowTextW(target, buf.as_mut_ptr(), 512);
+        assert_eq!(String::from_utf16_lossy(&buf[..n as usize]), expected);
+
+        // Start Alt-first, then stop Ctrl-first. The single Alt must not win.
+        SetWindowTextW(target, w!(""));
+        chord(target, &[VK_LMENU, VK_LCONTROL]);
+        assert!(wait_until(1800, || IsWindowVisible(panel) != 0));
+        wait_until(620, || false);
+        assert_ne!(IsWindowVisible(panel), 0);
+        chord(target, &[VK_LCONTROL, VK_LMENU]);
+        assert!(wait_until(5000, || IsWindowVisible(panel) == 0
+            && GetWindowTextLengthW(target)
+                == expected.encode_utf16().count() as i32));
         let n = GetWindowTextW(target, buf.as_mut_ptr(), 512);
         assert_eq!(String::from_utf16_lossy(&buf[..n as usize]), expected);
         PostMessageW(panel, WM_CLOSE, 0, 0);

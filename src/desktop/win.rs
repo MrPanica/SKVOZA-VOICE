@@ -102,6 +102,7 @@ struct Win {
     prefs: settings::Window,
     hwnd: HWND,
     reg: Option<(i32, Chord)>,
+    hold_reg: Option<(i32, Chord)>,
     scale: f32,
     pos: POINT,
     work: RECT,
@@ -109,39 +110,63 @@ struct Win {
     field: Option<field::Field>,
     icon: HICON,
 }
-impl System for Win {
-    fn bind(&mut self, k: Chord) -> bool {
-        if !k.valid() {
+fn raw(reg: Option<(i32, Chord)>) -> bool {
+    reg.is_some_and(|(_, k)| k.uses_raw_input())
+}
+
+// Each shortcut has two IDs so a failed reassignment leaves the old one active.
+// Modifier-only shortcuts share one raw input subscription for this window.
+fn bind_slot(
+    hwnd: HWND,
+    slot: &mut Option<(i32, Chord)>,
+    other: Option<(i32, Chord)>,
+    base: i32,
+    key: Option<Chord>,
+) -> bool {
+    if slot.map(|(_, k)| k) == key {
+        return true;
+    }
+    if other.is_some_and(|(_, k)| Some(k) == key) {
+        return false;
+    }
+    let id = if slot.is_some_and(|(id, _)| id == base) {
+        base + 1
+    } else {
+        base
+    };
+    let next = key.map(|k| (id, k));
+    unsafe {
+        if let Some(k) = key.filter(|k| !k.uses_raw_input())
+            && RegisterHotKey(hwnd, id, MOD_NOREPEAT | k.mods as u32, k.key as u32) == 0
+        {
             return false;
         }
-        unsafe {
-            let next = if self.reg.is_some_and(|(id, _)| id == 100) {
-                101
-            } else {
-                100
-            };
-            let was_pair = self.reg.is_some_and(|(_, key)| key.modifier_pair());
-            if k.modifier_pair() {
-                if !was_pair && !pairs::listen(self.hwnd) {
-                    return false;
-                }
-            } else {
-                if RegisterHotKey(self.hwnd, next, MOD_NOREPEAT | k.mods as u32, k.key as u32) == 0
-                {
-                    return false;
-                }
-                if was_pair && !pairs::listen(null_mut()) {
-                    UnregisterHotKey(self.hwnd, next);
-                    return false;
-                }
+        if !raw(other)
+            && raw(*slot) != raw(next)
+            && !pairs::listen(if raw(next) { hwnd } else { null_mut() })
+        {
+            if next.is_some() && !raw(next) {
+                UnregisterHotKey(hwnd, id);
             }
-            if let Some((old, chord)) = self.reg.replace((next, k))
-                && !chord.modifier_pair()
-            {
-                UnregisterHotKey(self.hwnd, old);
-            }
-            true
+            return false;
         }
+        if let Some((old, k)) = *slot
+            && !k.uses_raw_input()
+        {
+            UnregisterHotKey(hwnd, old);
+        }
+    }
+    *slot = next;
+    true
+}
+
+impl System for Win {
+    fn bind(&mut self, k: Chord) -> bool {
+        k.valid() && bind_slot(self.hwnd, &mut self.reg, self.hold_reg, 100, Some(k))
+    }
+    fn bind_hold(&mut self, k: Option<Chord>) -> bool {
+        k.is_none_or(Chord::hold_valid)
+            && bind_slot(self.hwnd, &mut self.hold_reg, self.reg, 102, k)
     }
     fn escape(&mut self, on: bool) {
         unsafe {
@@ -164,6 +189,7 @@ impl System for Win {
         [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
             .into_iter()
             .chain(self.reg.map(|(_, chord)| chord.key))
+            .chain(self.hold_reg.map(|(_, chord)| chord.key))
             .any(|k| unsafe { GetAsyncKeyState(k as i32) < 0 })
     }
     fn begin(&mut self) -> InputMode {
@@ -245,12 +271,14 @@ impl Win {
             hIcon: self.icon,
             ..Default::default()
         };
-        let tip = wide(
-            &self
-                .reg
-                .map(|(_, k)| format!("SKVOZA VOICE · {}", k.label()))
-                .unwrap_or("SKVOZA VOICE".into()),
-        );
+        let mut title = String::from("SKVOZA VOICE");
+        if let Some((_, key)) = self.reg {
+            title.push_str(&format!(" · {}", key.label()));
+        }
+        if let Some((_, key)) = self.hold_reg {
+            title.push_str(&format!(" · Удерживать {}", key.label()));
+        }
+        let tip = wide(&title);
         data.szTip[..tip.len()].copy_from_slice(&tip);
         unsafe {
             Shell_NotifyIconW(op, &data);
@@ -514,6 +542,7 @@ fn run_app(configure: impl FnOnce(&mut App, &mut Win)) -> Result<(), String> {
             prefs: settings::Window::new(h, icon)?,
             hwnd,
             reg: None,
+            hold_reg: None,
             scale: 1.,
             pos: POINT::default(),
             work: RECT::default(),
@@ -579,17 +608,16 @@ fn run_app(configure: impl FnOnce(&mut App, &mut Win)) -> Result<(), String> {
                 WM_INPUT if msg.hwnd == hwnd => {
                     // Raw input is enabled only for modifier-only shortcuts.
                     // Always give Windows its foreground input cleanup pass.
-                    if let Some((_, key)) = os.reg.filter(|(_, k)| k.modifier_pair())
-                        && !a.prefs.capturing()
-                    {
+                    if !a.prefs.capturing() {
                         let released = pair.raw(msg.lParam);
-                        if a.hold {
-                            held.observe_pair(
+                        if let Some((_, key)) = os.hold_reg.filter(|(_, k)| k.uses_raw_input()) {
+                            held.observe_modifiers(
                                 pair.down() == Some(key),
                                 a.mode,
                                 std::time::Instant::now(),
                             );
-                        } else if released == Some(key) {
+                        }
+                        if os.reg.is_some_and(|(_, key)| released == Some(key)) {
                             command = Some(Action::Toggle);
                         }
                     }
@@ -599,22 +627,29 @@ fn run_app(configure: impl FnOnce(&mut App, &mut Win)) -> Result<(), String> {
                     command = os.prefs.event(&mut a, &msg);
                 }
                 WM_HOTKEY if msg.hwnd == hwnd => {
-                    command = if msg.wParam == 90 {
-                        Some(Action::Cancel)
-                    } else if os
+                    let matches_id =
+                        |(id, k): (i32, Chord)| !k.uses_raw_input() && msg.wParam == id as usize;
+                    if msg.wParam == 90 {
+                        command = Some(Action::Cancel);
+                    } else if let Some((_, key)) = os
                         .reg
-                        .is_some_and(|(id, key)| !key.modifier_pair() && msg.wParam == id as usize)
+                        .into_iter()
+                        .chain(os.hold_reg)
+                        .find(|&r| matches_id(r))
                     {
-                        if a.prefs.capturing() {
-                            Some(Action::Key(a.key))
-                        } else if a.hold {
+                        command = if a.prefs.capturing() {
+                            super::preferences::input(
+                                &mut a,
+                                super::preferences::Input::Keys(key),
+                                0.,
+                                0.,
+                            )
+                        } else if os.hold_reg.is_some_and(matches_id) {
                             held.start(a.mode)
                         } else {
                             Some(Action::Toggle)
-                        }
-                    } else {
-                        None
-                    };
+                        };
+                    }
                 }
                 WM_LBUTTONDOWN if msg.hwnd == hwnd => {
                     let mut origin = POINT::default();
@@ -700,36 +735,42 @@ fn run_app(configure: impl FnOnce(&mut App, &mut Win)) -> Result<(), String> {
                     DispatchMessageW(&msg);
                 }
             }
-            if command.is_none() && a.hold && held.tracking() {
+            if command.is_none()
+                && held.tracking()
+                && let Some((_, key)) = os.hold_reg
+            {
                 // RegisterHotKey(Esc) alone does not fire while Ctrl/Alt is down.
                 if GetAsyncKeyState(VK_ESCAPE as i32) < 0 && a.mode.active() {
                     command = Some(Action::Cancel);
                 } else {
-                    command = held.poll(a.mode, hold::down(a.key), std::time::Instant::now());
+                    command = held.poll(a.mode, hold::down(key), std::time::Instant::now());
                 }
             }
             if let Some(act) = command {
-                if act == Action::Toggle && a.prefs.open {
+                if act == Action::BeginHold {
+                    // Once a hold wins, adding Ctrl and releasing cannot fire the toggle too.
+                    pair.cancel();
+                }
+                if matches!(act, Action::Toggle | Action::BeginHold) && a.prefs.open {
                     a.prefs.close();
                     os.prefs.sync(&mut a);
                 }
                 a.act(act, &mut os);
-                if matches!(act, Action::Key(_)) {
-                    pair = pairs::Press::default();
+                if matches!(act, Action::Key(_) | Action::HoldKey(_)) {
                     os.tray(NIM_MODIFY);
                 }
             }
             if a.prefs.capturing()
                 || matches!(
                     command,
-                    Some(Action::Key(_) | Action::Hold(_) | Action::Cancel | Action::Quit)
+                    Some(Action::Key(_) | Action::HoldKey(_) | Action::Cancel | Action::Quit)
                 )
             {
                 pair = pairs::Press::default();
                 held = hold::Gesture::default();
             }
         }
-        if os.reg.is_some_and(|(_, k)| k.modifier_pair()) {
+        if raw(os.reg) || raw(os.hold_reg) {
             pairs::listen(null_mut());
         }
         os.tray(NIM_DELETE);

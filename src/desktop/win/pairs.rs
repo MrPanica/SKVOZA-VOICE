@@ -1,4 +1,4 @@
-//! Modifier pairs pass through to the foreground app. Match on release so
+//! Modifier shortcuts pass through to the foreground app. Match on release so
 //! ordinary shortcuts such as Ctrl+Alt+K cannot start a dictation.
 use super::*;
 use crate::desktop::shortcut::{CTRL, SHIFT};
@@ -94,7 +94,7 @@ impl Press {
     ) -> Option<Chord> {
         let bit = modifier(key, scan, extended);
         if bit == 0 {
-            self.cancelled |= self.held != 0;
+            self.cancel();
             return None;
         }
         if !up {
@@ -116,13 +116,31 @@ impl Press {
         std::mem::take(self).candidate()
     }
 
+    pub(super) fn cancel(&mut self) {
+        self.cancelled |= self.held != 0;
+    }
+
     pub(super) fn down(&self) -> Option<Chord> {
         (self.held == self.seen).then(|| self.candidate()).flatten()
     }
 
     fn candidate(&self) -> Option<Chord> {
         let bits = self.seen;
-        if self.cancelled || bits.count_ones() != 2 || bits & (RALT | LWIN | RWIN) != 0 {
+        if self.cancelled || bits & (RALT | LWIN | RWIN) != 0 {
+            return None;
+        }
+        if bits.count_ones() == 1 {
+            let key = match bits {
+                LALT => VK_LMENU,
+                LCTRL => VK_LCONTROL,
+                RCTRL => VK_RCONTROL,
+                LSHIFT => VK_LSHIFT,
+                RSHIFT => VK_RSHIFT,
+                _ => return None,
+            };
+            return Some(Chord { mods: 0, key });
+        }
+        if bits.count_ones() != 2 {
             return None;
         }
         let ctrl = bits & (LCTRL | RCTRL) != 0;
@@ -191,6 +209,30 @@ mod tests {
                 p.update(VK_CONTROL, 0x1d, false, true),
                 (!extended).then_some(WANTED)
             );
+        }
+    }
+
+    #[test]
+    fn only_a_clean_single_modifier_can_start_a_hold() {
+        for key in [VK_LMENU, VK_LCONTROL, VK_RCONTROL, VK_LSHIFT, VK_RSHIFT] {
+            let single = Chord { mods: 0, key };
+            assert!(single.hold_valid() && !single.valid());
+            let mut press = Press::default();
+            press.update(key, 0, false, false);
+            assert_eq!(press.down(), Some(single));
+            assert_eq!(press.update(key, 0, false, true), Some(single));
+        }
+        let mut press = Press::default();
+        for other in [VK_TAB, VK_LCONTROL] {
+            press.update(VK_LMENU, 0, false, false);
+            if other == VK_LCONTROL {
+                press.cancel(); // Already began a hold.
+            }
+            press.update(other, 0, false, false);
+            assert_eq!(press.down(), None);
+            press.update(other, 0, false, true);
+            assert_eq!(press.down(), None);
+            assert_eq!(press.update(VK_LMENU, 0, false, true), None);
         }
     }
 
